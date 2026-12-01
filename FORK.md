@@ -276,7 +276,7 @@ Any change to fork content, such as this guide, goes through a PR.
 git fetch upstream main && git fetch origin main
 git switch -c sync/upstream-$(date +%Y%m%d) origin/main
 git merge --no-edit upstream/main
-git diff --stat upstream/main          # must list only FORK.md and AGENTS.md
+git diff --stat upstream/main          # must list only FORK.md, AGENTS.md and docs/factory-grant.md
 git push origin HEAD:main
 ```
 
@@ -303,6 +303,8 @@ When #4931, #4934, #6338 and #5387 ship in a component release, verify the stock
 installer contains their behavior before retiring the custom slot.
 
 ## Working rules for this fork
+
+For CEW follow-up drain work in this repository, read the [source-only factory grant](docs/factory-grant.md) from the authenticated default branch before issue selection or source work.
 
 - **Fork-only work** (this guide, fork settings): open the PR against `chrisohearn/cua` `main`.
 - **Product fixes:** branch from `upstream/main` and push to `origin`. Open the PR on
