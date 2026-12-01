@@ -6,7 +6,7 @@ This grant covers source delivery in this repository under its existing reposito
 
 - Select open, unparked issues within approved scope. Record missing binary acceptance criteria and retire issues only with evidence of their disposition.
 - Prepare source, tests and documentation from the fresh default branch and deliver them through a PR under the [repository guidance](../FORK.md). Follow the repository's ownership, admission and stop conditions.
-- Require a completed hosted Codex review and the [ci-gate](../.github/workflows/ci-gate.yml), [contributor attribution](../.github/workflows/ci-contributor-attribution.yml) and all applicable Cua checks on the exact PR head. Hold for missing or failed required evidence or open blocking findings, including where GitHub provides no branch protection. Hand the reviewed candidate to the repository owner for merge when the owner process applies.
+- Require a completed hosted Codex review, the [grant-verify](../.github/workflows/grant-verify.yml) check when it applies, and the [ci-gate](../.github/workflows/ci-gate.yml), [contributor attribution](../.github/workflows/ci-contributor-attribution.yml) and all applicable Cua checks on the exact PR head. Hold for missing or failed required evidence or open blocking findings, including where GitHub provides no branch protection. Hand the reviewed candidate to the repository owner for merge when the owner process applies.
 
 ## Live work and stop conditions
 

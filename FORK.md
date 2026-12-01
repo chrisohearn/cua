@@ -14,7 +14,7 @@ apply unchanged.
   that have not shipped in a `cua-driver-rs-v*` release yet.
 - **Not a long-lived variant.** On 2026-10-31 `main` was reset to mirror
   `trycua/cua` `main`. The old fork history is kept on `archive/fork-main-20261031`.
-  `main` now equals upstream plus this guide and the `AGENTS.md` pointer block.
+  `main` now equals upstream plus this guide, the `AGENTS.md` pointer block, the factory grant and its `grant-verify` check.
 
 Retire the custom host build when the PRs in [Divergence](#divergence-from-upstream) that it
 carries ship in an upstream `cua-driver-rs-v*` release. The fork itself stays
@@ -276,7 +276,7 @@ Any change to fork content, such as this guide, goes through a PR.
 git fetch upstream main && git fetch origin main
 git switch -c sync/upstream-$(date +%Y%m%d) origin/main
 git merge --no-edit upstream/main
-git diff --stat upstream/main          # must list only FORK.md, AGENTS.md and docs/factory-grant.md
+git diff --stat upstream/main          # must list only FORK.md, AGENTS.md, docs/factory-grant.md and .github/workflows/grant-verify.yml
 git push origin HEAD:main
 ```
 
