@@ -14,7 +14,7 @@ apply unchanged.
   that have not shipped in a `cua-driver-rs-v*` release yet.
 - **Not a long-lived variant.** On 2026-10-31 `main` was reset to mirror
   `trycua/cua` `main`. The old fork history is kept on `archive/fork-main-20261031`.
-  `main` now equals upstream plus this guide, the `AGENTS.md` pointer block, the factory grant and its `grant-verify` check.
+  `main` now equals upstream plus this guide and our trimmed `AGENTS.md`.
 
 Retire the custom host build when the PRs in [Divergence](#divergence-from-upstream) that it
 carries ship in an upstream `cua-driver-rs-v*` release. The fork itself stays
@@ -50,7 +50,7 @@ gh pr list -R trycua/cua --author chrisohearn --state open  # our upstream PRs
 
 ### On `main`
 
-Only docs: `FORK.md` and the `<!-- fork:start -->`…`<!-- fork:end -->` block at the end of `AGENTS.md`.
+Only docs: `FORK.md` and `AGENTS.md` (trimmed for fork use with the `<!-- fork:start -->`…`<!-- fork:end -->` block).
 No product, config or CI file differs from upstream.
 
 ### In the installed host build (`host/hyprland-seat-lifetime-0.56.2`, commit `6e5a0cd9d`)
@@ -276,13 +276,13 @@ Any change to fork content, such as this guide, goes through a PR.
 git fetch upstream main && git fetch origin main
 git switch -c sync/upstream-$(date +%Y%m%d) origin/main
 git merge --no-edit upstream/main
-git diff --stat upstream/main          # must list only FORK.md, AGENTS.md, docs/factory-grant.md and .github/workflows/grant-verify.yml
+git diff --stat upstream/main          # must list only FORK.md and AGENTS.md
 git push origin HEAD:main
 ```
 
 - Do not use `gh repo sync --force` or the "Discard commits" button. Both drop `FORK.md`.
-- Only the end of `AGENTS.md` can conflict. Keep upstream's text and re-append the
-  `<!-- fork:start -->`…`<!-- fork:end -->` block unchanged as the last lines.
+- `AGENTS.md` may conflict on sync. Keep relevant upstream changes and re-append
+  the `<!-- fork:start -->`…`<!-- fork:end -->` block at the end.
 - After every push to `main`, disable any scheduled workflow GitHub newly registered.
   The first command must print nothing:
 
@@ -303,8 +303,6 @@ When #4931, #4934, #6338 and #5387 ship in a component release, verify the stock
 installer contains their behavior before retiring the custom slot.
 
 ## Working rules for this fork
-
-For CEW follow-up drain work in this repository, read the [source-only factory grant](docs/factory-grant.md) from the authenticated default branch before issue selection or source work.
 
 - **Fork-only work** (this guide, fork settings): open the PR against `chrisohearn/cua` `main`.
 - **Product fixes:** branch from `upstream/main` and push to `origin`. Open the PR on
