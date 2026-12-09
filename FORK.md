@@ -26,7 +26,7 @@ All paths are on the Omarchy workstation, user `cohearn`, `HOME=/home/cohearn`.
 
 | What | Where | Notes |
 | --- | --- | --- |
-| Installed driver | `~/.cua-driver/packages/current` → `releases/0.38.0-main-6e5a0cd-x86_64-unknown-linux-gnu` | Built from fork commit `6e5a0cd9d` (branch `host/hyprland-seat-lifetime-0.56.2`); `BUILD-PROVENANCE.json` in the slot. Previous build kept for rollback: `releases/0.38.0-main-86e6db7-x86_64-unknown-linux-gnu`. |
+| Installed driver | `~/.cua-driver/packages/current` → `releases/0.38.0-main-b26c5ce-x86_64-unknown-linux-gnu` | Built `2026-11-15` with `RUSTUP_TOOLCHAIN=1.99.0` from `source_revision` `b26c5cee00da530b0fde21a212801f013d584181` (`chrisohearn/cua` PR #31 merging `75a68a837` / `chrisohearn/cua#22` bounded semantic-read fallback onto `6e5a0cd9d`, merged onto `origin/host/hyprland-seat-lifetime-0.56.2` at `3e7fcd34f`); `BUILD-PROVENANCE.json` in the slot. Rollback slot: `releases/0.38.0-main-6e5a0cd-x86_64-unknown-linux-gnu`. |
 | `cua-driver` on `PATH` | `~/.local/bin/cua-driver` → `~/.cua-driver/packages/current/cua-driver` | Every consumer below resolves the binary through this symlink. |
 | Host daemon | `cua-driver.service` (`~/.config/systemd/user/cua-driver.service`) | `cua-driver serve --permission-mode unrestricted --dangerously-bypass-approvals`, `CUA_DRIVER_RS_ENABLE_WAYLAND=1`. Socket `~/.cache/cua-driver/cua-driver.sock`. Drives Chris's own screen; use it only when he asks. |
 | Agent desktop daemon | `agent-desktop-cua.service`, part of `agent-desktop.target` | `agent-desktop run cua` starts `cua-driver serve --socket $XDG_RUNTIME_DIR/agent-desktop/cua.sock … --no-overlay` on invisible display `:42`. Agents do all browser work here. |
@@ -53,18 +53,33 @@ gh pr list -R trycua/cua --author chrisohearn --state open  # our upstream PRs
 Only docs: `FORK.md` and `AGENTS.md` (trimmed for fork use with the `<!-- fork:start -->`…`<!-- fork:end -->` block).
 No product, config or CI file differs from upstream.
 
-### In the installed host build (`host/hyprland-seat-lifetime-0.56.2`, commit `6e5a0cd9d`)
+### In the installed host build (`origin/host/hyprland-seat-lifetime-0.56.2`, `3e7fcd34f` / `b26c5cee0`)
 
-Installed 2026-11-09. It is the `86e6db71c` build below plus session-lifetime
-Hyprland agent seats ([trycua/cua#4257](https://github.com/trycua/cua/issues/4257) item 2).
-It supersedes closed fork PR #26 (`e3c0769d1`); that PR targeted `main` by mistake.
-The plugin advertises a lane's `Cua-Agent` `wl_seat` only while an isolated-input
-session uses it, so GPUI apps (Zed, Flea) keep the user's seat when no agent works.
-The driver orders seats by `wl_seat` version when it picks the primary seat.
-Evidence: 210 Rust Wayland tests, 25 plugin unit tests, 628 Python tests; after
-login, one `wl_seat` (`Hyprland`) is visible while idle. Live background-input
-acceptance was skipped: the driver qualifies only libreoffice-fresh 26.2.5-3 and
-inkscape 1.4.4-6, and neither is installed.
+Built `2026-11-15` with `RUSTUP_TOOLCHAIN=1.99.0` into
+`releases/0.38.0-main-b26c5ce-x86_64-unknown-linux-gnu` from `source_revision`
+`b26c5cee00da530b0fde21a212801f013d584181` (`chrisohearn/cua` PR #31 merging
+`75a68a837` / `chrisohearn/cua#22` bounded semantic-read fallback onto
+`6e5a0cd9d`, merged onto `origin/host/hyprland-seat-lifetime-0.56.2` at
+`3e7fcd34f`). A full-depth `DOM.getDocument` failure now gets one bounded
+depth-8 fallback instead of walking nine more depths against call deadlines.
+The Hyprland plugin is unchanged (`0.38.0-seat-lifetime-r2-hyprland-0.56.2`,
+protocol 3); rollback driver slot:
+`releases/0.38.0-main-6e5a0cd-x86_64-unknown-linux-gnu`.
+Evidence: `cua-driver-core` `browser::` (258 passed) and `batch_tools::` (61 passed),
+`platform-linux` `wayland` (243 passed) and `browser_setup_ui` (21 passed), and
+two identical from-scratch release builds (`BUILD-PROVENANCE.json`).
+
+Its `6e5a0cd9d` base (installed 2026-11-09) adds session-lifetime Hyprland agent
+seats ([trycua/cua#4257](https://github.com/trycua/cua/issues/4257) item 2) on
+top of the `86e6db71c` build below, superseding closed fork PR #26 (`e3c0769d1`,
+which targeted `main` by mistake). The plugin advertises a lane's `Cua-Agent`
+`wl_seat` only while an isolated-input session uses it, so GPUI apps (Zed, Flea)
+keep the user's seat when no agent works, and the driver orders seats by
+`wl_seat` version when picking the primary seat. Prior seat-lifetime evidence:
+210 Rust Wayland tests, 25 plugin unit tests, 628 Python tests; after login, one
+`wl_seat` (`Hyprland`) is visible while idle. Live background-input acceptance was
+skipped: the driver qualifies only libreoffice-fresh 26.2.5-3 and inkscape
+1.4.4-6, and neither is installed.
 
 ### In the previous host build (`host/cua-semantic-throughput-9350d041`, commit `86e6db71c`)
 
@@ -186,9 +201,9 @@ separate worktree, never in the main checkout:
 export PATH="$HOME/.cargo/bin:$PATH"
 git fetch origin
 # First time:
-git worktree add --detach ~/.cache/cua-host-build origin/host/cua-semantic-throughput-9350d041
+git worktree add --detach ~/.cache/cua-host-build origin/host/hyprland-seat-lifetime-0.56.2
 # Later rebuilds, when the worktree already exists:
-git -C ~/.cache/cua-host-build checkout --detach origin/host/cua-semantic-throughput-9350d041
+git -C ~/.cache/cua-host-build checkout --detach origin/host/hyprland-seat-lifetime-0.56.2
 cd ~/.cache/cua-host-build/libs/cua-driver/rust
 cargo build --locked -p cua-driver -p cursor-theme-cli --release --features cua-driver/portal-input
 target/release/cua-driver --version        # cua-driver 0.38.0
@@ -202,11 +217,13 @@ because the daemons use only `cua-driver`, `cua-cursor-theme` and `wayland-helpe
 ### Test
 
 Plain `cargo test` is hermetic (see `AGENTS.md`, "Cua Driver test ownership").
-Focused tests for our two changes, run from `libs/cua-driver/rust`:
+Focused tests for our host changes, run from `libs/cua-driver/rust`:
 
 ```bash
 cargo test --locked -p cua-driver-core --lib browser::
+cargo test --locked -p cua-driver-core --lib batch_tools::
 cargo test --locked -p platform-linux --features portal-input --lib browser_setup_ui
+cargo test --locked -p platform-linux --features portal-input --lib wayland
 ```
 
 The full `platform-linux` suite needs `Xvfb` for
@@ -268,7 +285,7 @@ hyprctl plugin list
 
 ## Sync from upstream
 
-`main` is upstream plus the commit that adds this guide, so sync by merging, never by resetting.
+`main` is upstream plus `FORK.md` and our trimmed `AGENTS.md`, so sync by merging, never by resetting.
 Push a clean sync merge straight to `main`; it adds no fork content, so it needs no PR.
 Any change to fork content, such as this guide, goes through a PR.
 
@@ -294,13 +311,16 @@ gh workflow disable <workflow-file-name.yml> -R chrisohearn/cua    # for each pa
 ```
 
 To refresh the host build after a sync, fetch upstream and origin, then start a
-new worktree from `origin/host/cua-semantic-throughput-9350d041` and merge
-`upstream/main` there. Preserve the existing-profile, headless, deep-reply and
-semantic-identity changes until their replacements are present upstream. Do not
-reset or add host integration commits to the branches backing upstream PRs.
-Run the focused tests, push the host branch, rebuild and install as above.
-When #4931, #4934, #6338 and #5387 ship in a component release, verify the stock
-installer contains their behavior before retiring the custom slot.
+new worktree from `origin/host/hyprland-seat-lifetime-0.56.2` (which contains
+PR #31 at `3e7fcd34f`) and merge `upstream/main` there. Preserve the
+existing-profile, headless, deep-reply, semantic-identity, Hyprland
+session-lifetime seat (`trycua/cua#4257` item 2), and bounded semantic-read
+fallback (`chrisohearn/cua#22` / PR #31) changes until their replacements are
+present upstream. Do not reset or add host integration commits to the branches
+backing upstream PRs. Run the focused tests, push the host branch, rebuild and
+install as above. When #4931, #4934, #6338, #5387, `trycua/cua#4257` item 2,
+and `chrisohearn/cua#22` ship in a component release, verify the stock installer
+contains their behavior before retiring the custom slot.
 
 ## Working rules for this fork
 
