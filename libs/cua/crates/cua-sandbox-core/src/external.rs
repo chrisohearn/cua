@@ -313,6 +313,9 @@ struct Cache {
     /// The fingerprint the last scan saw: each directory's and each
     /// executable's modification time.
     fingerprint: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    /// A fingerprinted time was too close to the scan to prove nothing
+    /// changed after it (see [`RACY_WINDOW`]), so the next call scans again.
+    racy: bool,
     discovery: Arc<Discovery>,
     /// `info` answers by executable and modification time, so an
     /// unchanged executable is not asked again.
@@ -410,9 +413,10 @@ impl Registry {
         {
             fingerprint.push(file_stamp(&p));
         }
-        if cache.scanned && cache.fingerprint == fingerprint {
+        if cache.scanned && !cache.racy && cache.fingerprint == fingerprint {
             return cache.discovery.clone();
         }
+        let scanned_at = SystemTime::now();
         let discovery = Arc::new(scan(&dirs, &mut cache.manifests));
         // Fingerprint again over what this scan found.
         let mut fp: Vec<_> = fingerprint.into_iter().take(dirs.len()).collect();
@@ -424,12 +428,25 @@ impl Registry {
         {
             fp.push(file_stamp(&p));
         }
+        cache.racy = fp.iter().any(|(_, t, _)| {
+            t.is_some_and(
+                |t| !matches!(scanned_at.duration_since(t), Ok(age) if age >= RACY_WINDOW),
+            )
+        });
         cache.fingerprint = fp;
         cache.discovery = discovery.clone();
         cache.scanned = true;
         discovery
     }
 }
+
+/// How close to a scan a modification time must be for the cache not to
+/// trust it. File systems stamp times from a coarse clock (Linux updates it
+/// every few milliseconds; FAT keeps two-second times), so a provider
+/// installed just after a scan can leave its directory's time unchanged.
+/// Like Git's racy-index check, a scan that saw a time this recent is
+/// repeated on the next call instead of reused.
+const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 fn file_stamp(p: &Path) -> (PathBuf, Option<SystemTime>, u64) {
     let m = std::fs::metadata(p).ok();
@@ -1447,6 +1464,27 @@ impl LocalRuntime for WithExternal {
         }
     }
 
+    async fn network_events(
+        &self,
+        name: &str,
+    ) -> RuntimeResult<Vec<cua_vmm::egress::NetworkEvent>> {
+        match self.owner(name).await {
+            Some(rt) => rt.network_events(name).await,
+            None => self.inner.network_events(name).await,
+        }
+    }
+
+    async fn set_network(
+        &self,
+        name: &str,
+        settings: &cua_vmm::network::NetworkSettings,
+    ) -> RuntimeResult<cua_vmm::network::Applied> {
+        match self.owner(name).await {
+            Some(rt) => rt.set_network(name, settings).await,
+            None => self.inner.set_network(name, settings).await,
+        }
+    }
+
     async fn suspend(&self, name: &str) -> RuntimeResult<()> {
         match self.owner(name).await {
             Some(rt) => rt.suspend(name).await,
@@ -1627,6 +1665,13 @@ impl LocalRuntime for WithExternal {
         match self.by_type(runtime_type) {
             Some(rt) => rt.stop_reason(name, runtime_type).await,
             None => self.inner.stop_reason(name, runtime_type).await,
+        }
+    }
+
+    async fn mend(&self, name: &str, runtime_type: &str) -> RuntimeResult<Option<LocalInstance>> {
+        match self.by_type(runtime_type) {
+            Some(rt) => rt.mend(name, runtime_type).await,
+            None => self.inner.mend(name, runtime_type).await,
         }
     }
 
@@ -1821,12 +1866,15 @@ mod tests {
             headless: false,
             spacesd: None,
             egress: Default::default(),
+            network: None,
+            tree: None,
             gpu: None,
             probes: vec![],
             ephemeral: false,
             warm: None,
             mounts: vec![],
             forkable: false,
+            keep_files: None,
         };
         let v = start_request(&spec).unwrap();
         assert!(v.get("registry_credentials").is_none());

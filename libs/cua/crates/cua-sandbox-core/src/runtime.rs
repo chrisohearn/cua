@@ -9,6 +9,26 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 
+/// The `files` word of a create request: `keep` or `discard` (empty: the
+/// default, `None`). Anything else is an error naming the valid words.
+pub fn parse_files(word: &str) -> std::result::Result<Option<bool>, String> {
+    match word.trim() {
+        "" => Ok(None),
+        "keep" => Ok(Some(true)),
+        "discard" => Ok(Some(false)),
+        other => Err(format!("files must be `keep` or `discard`, not `{other}`")),
+    }
+}
+
+/// The `files` word of a [`LocalStartSpec::keep_files`] (empty for the default).
+pub fn files_word(keep: Option<bool>) -> &'static str {
+    match keep {
+        None => "",
+        Some(true) => "keep",
+        Some(false) => "discard",
+    }
+}
+
 /// Result of a runtime call; errors are plain strings (the adapter maps
 /// `cua_vmm::VmmError` into this).
 pub type RuntimeResult<T> = std::result::Result<T, RuntimeError>;
@@ -45,6 +65,10 @@ pub enum RuntimeError {
     /// the error lists what would.
     #[error("{0}")]
     InvalidPlacement(crate::placement::PlacementError),
+    /// The backend refused the request itself (an image reference it
+    /// cannot pull, say): the same request fails the same way.
+    #[error("{0}")]
+    InvalidArgument(String),
     /// Anything else.
     #[error("{0}")]
     Other(String),
@@ -140,6 +164,15 @@ pub struct LocalStartSpec {
         skip_serializing_if = "cua_vmm::egress::EgressPolicy::is_empty"
     )]
     pub egress: cua_vmm::egress::EgressPolicy,
+    /// The sandbox's network settings ([`cua_vmm::network`]), compiled by
+    /// the runtime. `None`: a caller from before network settings (the
+    /// runtime keeps to `restrict_network` and `egress`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<cua_vmm::network::NetworkSettings>,
+    /// The tree it belongs to ([`cua_vmm::StartSpec::tree`]); `None`: its
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     /// A GPU option of the runtime (see [`crate::gpu`]); `None`: no GPU.
     #[serde(default)]
     pub gpu: Option<String>,
@@ -170,6 +203,13 @@ pub struct LocalStartSpec {
     /// when set).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forkable: bool,
+    /// Whether a local gVisor container keeps its files across a stop and a
+    /// start (`Some(true)`), or may lose them (`Some(false)`: it then starts
+    /// warm and can take memory checkpoints). `None`: the runtime's default,
+    /// which keeps them. Other backends keep their disk and ignore it (and an
+    /// external runtime's start request carries it only when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_files: Option<bool>,
 }
 
 /// A readiness probe handed to the local backend.
@@ -467,6 +507,14 @@ pub trait LocalRuntime: Send + Sync {
         Ok(None)
     }
 
+    /// Repairs the running instance `name` when it lost what it needs to be
+    /// reached (a macOS VM whose network gateway ended), returning it as it
+    /// is now when it had to be restarted. Default: nothing to repair.
+    async fn mend(&self, name: &str, runtime_type: &str) -> RuntimeResult<Option<LocalInstance>> {
+        let _ = (name, runtime_type);
+        Ok(None)
+    }
+
     /// Copy-on-write clone of a stopped instance or checkpoint.
     async fn fork(&self, source: &str, new_name: &str) -> RuntimeResult<()> {
         Err(RuntimeError::Unsupported {
@@ -674,6 +722,30 @@ pub trait LocalRuntime: Send + Sync {
         Ok(Default::default())
     }
 
+    /// What instance `name` tried to reach and its rules refused, most
+    /// recent first (empty where the runtime does not count them).
+    async fn network_events(
+        &self,
+        name: &str,
+    ) -> RuntimeResult<Vec<cua_vmm::egress::NetworkEvent>> {
+        let _ = name;
+        Ok(vec![])
+    }
+
+    /// Replaces instance `name`'s network settings ([`cua_vmm::network`]),
+    /// kept with it; says whether they hold now or from its next start.
+    async fn set_network(
+        &self,
+        name: &str,
+        settings: &cua_vmm::network::NetworkSettings,
+    ) -> RuntimeResult<cua_vmm::network::Applied> {
+        let _ = (name, settings);
+        Err(RuntimeError::Unsupported {
+            backend: self.backend(),
+            op: "changing network settings (this runtime keeps none)".into(),
+        })
+    }
+
     /// Builds `spec` (image layers on the container image `spec.from`)
     /// into this machine's container engine and returns the reference to
     /// run (`container:<ref>`). Cached by the same content hash as remote
@@ -713,5 +785,24 @@ mod guest_display_tests {
             ..d
         };
         assert_eq!(plain.redacted_url(), "vnc://127.0.0.1:5901");
+    }
+
+    /// `files` is `keep` or `discard`; empty is the default; anything else is
+    /// refused with the valid words.
+    #[test]
+    fn the_files_word_parses_and_round_trips() {
+        use super::{files_word, parse_files};
+        assert_eq!(parse_files(""), Ok(None));
+        assert_eq!(parse_files(" keep "), Ok(Some(true)));
+        assert_eq!(parse_files("discard"), Ok(Some(false)));
+        for keep in [None, Some(true), Some(false)] {
+            assert_eq!(parse_files(files_word(keep)), Ok(keep));
+        }
+        let e = parse_files("Keep").unwrap_err();
+        assert!(
+            e.contains("`keep` or `discard`") && e.contains("`Keep`"),
+            "{e}"
+        );
+        assert!(parse_files("forever").is_err());
     }
 }

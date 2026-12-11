@@ -10,6 +10,11 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * run_steps (one batch with an end-of-batch observation),
   * run_script (listed by default; a script loop clicks by token; no I/O),
   * set_value on a drop-down combo box and on an editable combo box,
+  * set_value on a multiline native edit (Windows): the row lists set_value
+    and the app's TextChanged handler sees the lines; on a 3-character text
+    box a longer value is refused as write_not_applied, not reported as set,
+  * set_value in the foreground on a combo box with no options (Linux) is
+    refused as option_not_found and leaves no popup behind,
   * display_only previews (and plain screenshot-only reads) keep the agent's
     element tokens valid.
 
@@ -126,9 +131,11 @@ class Call:
 
 
 class Smoke:
-    def __init__(self, mcp, out):
+    def __init__(self, mcp, out, open_session=None):
         self.mcp = mcp
         self.out = out
+        # Opens another initialized MCP session (its own session id) on the daemon.
+        self.open_session = open_session
         self.results = []
         self.calls = []
         self.pid = None
@@ -401,6 +408,9 @@ def run_checks(smoke):
     combo_check(smoke, "Color", "Blue", editable=False)
     combo_check(smoke, "Size", "Large", editable=True)
     unknown_option_check(smoke)
+    if WINDOWS:
+        multiline_edit_check(smoke)
+        limited_edit_check(smoke)
 
     # 7. element_token alone, no pid: the token names its pid.
     token_without_pid_check(smoke)
@@ -409,7 +419,8 @@ def run_checks(smoke):
     display_only_check(smoke)
 
     # 7b. Lean-read ergonomics from the v035 bench: since:"latest", a bare row
-    # number as element_token, run_steps observe:true, zoom x/y/width/height.
+    # number as element_token (one read only), run_steps observe:true,
+    # zoom x/y/width/height.
     lean_read_ergonomics_check(smoke)
 
     # 7c. The pre-0.35 name run_actions still runs, unlisted, with a note.
@@ -436,6 +447,10 @@ def run_checks(smoke):
         hard(status),
         evidence,
     )
+
+    # 9. A combo box with no options, through the foreground popup fallback.
+    if not WINDOWS:
+        empty_combo_check(smoke)
 
 
 def hard(status):
@@ -559,24 +574,58 @@ def display_only_check(smoke):
     )
 
 
+def bare_row_problems(smoke):
+    """A bare row number names a read only while it is its caller's only read
+    of the window. This session has read the window many times, so a fresh
+    session reads once and acts on a bare row (must land), then reads again
+    and the same bare row must be refused as stale_bare_row, not re-pointed."""
+    problems = []
+    fresh = Smoke(smoke.open_session(), smoke.out)
+    fresh.pid, fresh.window_id = smoke.pid, smoke.window_id
+    try:
+        state = fresh.read()
+        before = count_value(tree(state))
+        increment = find_row(tree(state), BUTTON, "Increment")
+        args = {"pid": fresh.pid, "window_id": fresh.window_id, "element_token": str(increment)}
+        click = fresh.call("click", args)
+        after = fresh.wait_for_text(f"Count: {(before or 0) + 1}")
+        if click.is_error:
+            problems.append(f"bare row after one read: click {json.dumps(args)} -> {click.first_line()}")
+        elif f"Count: {(before or 0) + 1}" not in tree(after):
+            problems.append(f"bare row click after one read ok but the count did not move from {before}")
+        # wait_for_text read the window again: the number no longer names one read.
+        stale = fresh.call("click", args)
+        reason = stale.structured.get("reason")
+        if not stale.is_error or reason != "stale_bare_row":
+            problems.append(
+                f"bare row after a re-read: click {json.dumps(args)} -> is_error={stale.is_error}, "
+                f"reason {reason!r}: {stale.first_line()}"
+            )
+    finally:
+        smoke.calls.extend(fresh.calls)
+        fresh.mcp.close()
+    return problems
+
+
 def lean_read_ergonomics_check(smoke):
     check = "since:latest, bare row token, run_steps observe:true, zoom x/y/width/height, scroll dy"
-    problems = []
+    problems = bare_row_problems(smoke)
     smoke.read()
     latest = smoke.read(since="latest")
     if latest.structured.get("since_status") not in ("diff", "no_change"):
         problems.append(f"since=latest gave since_status={latest.structured.get('since_status')!r}")
 
+    # This session has read the window many times, so act by the full token.
     state = smoke.read()
     before = count_value(tree(state))
     increment = find_row(tree(state), BUTTON, "Increment")
-    row_args = {"pid": smoke.pid, "window_id": smoke.window_id, "element_token": str(increment)}
+    row_args = {"pid": smoke.pid, "window_id": smoke.window_id, "element_token": token(state, increment)}
     click = smoke.call("click", row_args)
     after = smoke.wait_for_text(f"Count: {(before or 0) + 1}")
     if click.is_error:
         problems.append(f"click {json.dumps(row_args)} -> {click.first_line()}")
     elif f"Count: {(before or 0) + 1}" not in tree(after):
-        problems.append(f"bare row click ok but the count did not move from {before}")
+        problems.append(f"full-token click ok but the count did not move from {before}")
 
     increment = find_row(tree(after), BUTTON, "Increment")
     batch = smoke.call("run_steps", {
@@ -606,7 +655,8 @@ def lean_read_ergonomics_check(smoke):
         "; ".join(problems)
         or f"scroll dy:'3' -> {'ok' if not scrolled.is_error else scrolled.first_line()}; "
         f"since=latest -> {latest.structured.get('since_status')}; click element_token "
-        f"{str(increment)!r} + window_id -> Count moved; observe:true -> "
+        f"{row_args['element_token']!r} + window_id -> Count moved; a bare row lands after one "
+        f"read and is refused as stale_bare_row after a re-read; observe:true -> "
         f"{observed.get('since_status')}; zoom x/y/width/height -> "
         f"{'ok' if not zoom.is_error else zoom.first_line()}",
     )
@@ -699,6 +749,94 @@ def unknown_option_check(smoke):
     else:
         status, evidence = "pass", f"option_not_found: {result.first_line()}"
     smoke.record(check, hard(status), evidence)
+
+
+def multiline_edit_check(smoke):
+    """A multiline native Edit (classic Notepad's text area is one) lists
+    set_value, and set_value reaches the app's TextChanged handler (#7713)."""
+    check = "set_value on a multiline edit (listed, and the app sees the lines)"
+    state = smoke.read(full_output=True)
+    md = tree(state)
+    row = find_row(md, ENTRY, "Notes field")
+    if row is None:
+        smoke.record(check, "fail", "no Edit row named 'Notes field' in the tree")
+        return
+    problems = []
+    listed = row_text(md, row)
+    if not re.search(r"actions=\[[^\]]*\bset_value\b", listed):
+        problems.append(f"row [{row}] does not list set_value: `{listed}`")
+    args = {"pid": smoke.pid, "element_token": token(state, row), "value": "alpha\nbeta"}
+    result = smoke.call("set_value", args)
+    expected = "Notes: alpha / beta"
+    fresh = smoke.wait_for_text(expected)
+    if result.is_error:
+        problems.append(f"set_value -> {result.first_line()}")
+    elif expected not in tree(fresh):
+        problems.append(
+            f"set_value reported success ({result.first_line()}) but no '{expected}': "
+            f"the control reads `{row_text(tree(fresh), row)}`"
+        )
+    smoke.record(
+        check,
+        "fail" if problems else "pass",
+        "; ".join(problems)
+        or f"row [{row}] lists set_value; set_value -> {result.first_line()}; "
+        f"fresh snapshot shows '{expected}'",
+    )
+
+
+def limited_edit_check(smoke):
+    """A native edit with a text limit truncates the write: set_value must
+    fail as write_not_applied, not report success."""
+    check = "set_value past a text box's MaxLength is refused as write_not_applied"
+    state = smoke.read()
+    row = find_row(tree(state), ENTRY, "Code field")
+    if row is None:
+        smoke.record(check, "fail", "no Edit row named 'Code field' in the tree")
+        return
+    args = {"pid": smoke.pid, "element_token": token(state, row), "value": "abcdef"}
+    result = smoke.call("set_value", args)
+    code = result.structured.get("code")
+    if not result.is_error:
+        status, evidence = "fail", f"reported success: {result.first_line()}"
+    elif code != "write_not_applied":
+        status, evidence = "fail", f"refused with code {code!r}: {result.first_line()}"
+    else:
+        status, evidence = "pass", f"write_not_applied: {result.first_line()}"
+    smoke.record(check, status, evidence)
+
+
+def empty_combo_check(smoke):
+    """set_value in the foreground on a drop-down that lists no options:
+    the popup fallback refuses it as option_not_found, changes nothing and
+    leaves no popup holding the pointer."""
+    check = "set_value on a combo box with no options refuses it (foreground)"
+    state = smoke.read()
+    combo = find_row(tree(state), COMBO, "Empty")
+    if combo is None:
+        smoke.record(check, "fail", "no combo row named 'Empty' in the tree")
+        return
+    args = {"pid": smoke.pid, "element_token": token(state, combo), "value": "Blue",
+            "delivery_mode": "foreground"}
+    result = smoke.call("set_value", args)
+    fresh = smoke.read()
+    code = result.structured.get("code")
+    problems = []
+    if not result.is_error:
+        problems.append(f"reported success: {result.first_line()}")
+    elif code != "option_not_found":
+        problems.append(f"refused with code {code!r}, expected 'option_not_found': "
+                        f"{result.first_line()}")
+    if "Empty: none" not in tree(fresh):
+        problems.append("the Empty label changed")
+    landed, detail = click_still_lands(smoke)
+    if not landed:
+        problems.append(detail)
+    smoke.record(
+        check,
+        "fail" if problems else "pass",
+        "; ".join(problems) or f"option_not_found: {result.first_line()}; {detail}",
+    )
 
 
 def row_text(markdown, index):
@@ -812,15 +950,22 @@ def main():
 
     daemon = start_daemon(driver, socket, env, daemon_log)
     fixture = None
-    mcp = Mcp(driver, socket, env, mcp_log)
-    smoke = Smoke(mcp, out)
-    platform_name = "Windows (WinForms)" if WINDOWS else "Linux Xvfb (GTK3)"
-    try:
+
+    def open_session():
+        mcp = Mcp(driver, socket, env, mcp_log)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
+            mcp.close()
             raise RuntimeError(f"initialize failed: {init['error']}")
         mcp.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
         mcp.proc.stdin.flush()
+        return mcp
+
+    mcp = None
+    smoke = Smoke(None, out, open_session)
+    platform_name = "Windows (WinForms)" if WINDOWS else "Linux Xvfb (GTK3)"
+    try:
+        mcp = smoke.mcp = open_session()
         version = smoke.call("get_config", {})
         print("driver config:", version.text[:800], flush=True)
 
@@ -833,7 +978,8 @@ def main():
         smoke.record("smoke harness", "fail", f"{type(error).__name__}: {error}")
     finally:
         write_reports(smoke, out, platform_name)
-        mcp.close()
+        if mcp is not None:
+            mcp.close()
         for proc in (fixture, daemon):
             if proc is not None and proc.poll() is None:
                 proc.terminate()

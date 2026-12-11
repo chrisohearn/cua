@@ -47,8 +47,11 @@ fn spec(name: &str) -> LocalStartSpec {
         warm: None,
         mounts: vec![],
         forkable: false,
+        keep_files: None,
         headless: false,
         egress: Default::default(),
+        network: None,
+        tree: None,
         // A bare alpine, as it is.
         spacesd: Some(false),
     }

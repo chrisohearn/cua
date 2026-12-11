@@ -246,6 +246,9 @@ fn detail_json(e: &E2b, r: &Record) -> Value {
         "diskSizeMB": r.disk_mb,
         "metadata": r.metadata,
         "state": state_name(r),
+        // Newer SDKs require both keys; neither limit is modelled, so both are null.
+        "pausedRetentionSeconds": Value::Null,
+        "expiresAt": Value::Null,
         "allowInternetAccess": if r.extra.get("internet_set").is_some() { json!(r.internet) } else { Value::Null },
         "lifecycle": {
             "autoResume": r.auto_resume,
@@ -286,6 +289,8 @@ fn listed_json(r: &Record) -> Value {
         "metadata": r.metadata,
         "state": state_name(r),
         "envdVersion": ENVD_VERSION,
+        "pausedRetentionSeconds": Value::Null,
+        "expiresAt": Value::Null,
     });
     if let Some(a) = &r.alias {
         v["alias"] = json!(a);
@@ -500,11 +505,7 @@ pub(super) async fn ensure_default_user(
     if !e.cfg.create_default_user || user == "root" {
         return;
     }
-    let script = format!(
-        "id -u {user} >/dev/null 2>&1 && exit 0; \
-         (useradd -m -s /bin/bash {user} || adduser -D -s /bin/sh {user}) >/dev/null 2>&1 || exit 1; \
-         if [ -d /etc/sudoers.d ]; then echo '{user} ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/90-{user} && chmod 440 /etc/sudoers.d/90-{user}; fi"
-    );
+    let script = crate::guest::create_user_script(user);
     match crate::guest::run_as_idempotent(c, driver, "root", &script, &[]).await {
         Ok(out) if out.success() => {}
         Ok(out) => tracing::warn!(

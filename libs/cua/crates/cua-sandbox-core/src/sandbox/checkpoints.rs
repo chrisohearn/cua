@@ -480,6 +480,7 @@ impl Sandboxes {
             warm: Some(false),
             mounts: vec![],
             forkable: false,
+            keep_files: None,
             name: new_name.to_string(),
             image: template
                 .image
@@ -509,6 +510,8 @@ impl Sandboxes {
             headless: false,
             spacesd: None,
             egress: Default::default(),
+            network: None,
+            tree: None,
             gpu: None,
             probes: probes
                 .iter()

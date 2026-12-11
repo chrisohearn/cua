@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Pure exact-target decisions for macOS-style background input (v1).
 //!
 //! Background mutation must carry one exact `(pid, CGWindowID)` target from
@@ -42,6 +45,11 @@ pub enum ElementAncestry {
     /// The live element ascends to an AX window whose CGWindowID is the
     /// requested one.
     ProvenDescendant,
+    /// The requested window's own AX subtree lists the element's container,
+    /// but the element draws in a separate WindowServer window and names no
+    /// window upward (a Mac Catalyst pop-up's menu). A semantic AX action
+    /// reaches it; pointer and key input routed to the window do not.
+    ProvenSemanticOnly,
     /// The live element ascends to a different window of the same process.
     OutsideTargetWindow,
     /// Ancestry could not be resolved (dead element, SPI failure). An address
@@ -80,6 +88,18 @@ pub struct BackgroundTargetFacts {
     /// accessibility windows read as empty, so no route can reach the target.
     /// `false` when the platform cannot tell; the other facts then decide.
     pub screen_locked: bool,
+    /// Gathered only while `screen_locked`, when accessibility reads as empty:
+    /// WindowServer's on-screen list alone. `Some(n)` when the target is on
+    /// screen and `n` other on-screen windows of the pid, on any layer, could
+    /// hold its keys; `None` when the target is not on screen (minimized, hidden,
+    /// another Space) or nothing was gathered.
+    pub locked_on_screen_siblings: Option<usize>,
+    /// The application did not answer an accessibility request within the
+    /// messaging timeout: its main thread is busy or blocked. Every AX fact
+    /// above then reads as missing, so without this the decision would blame
+    /// the window (off-Space) or the element (outside the target window).
+    /// `false` when the application answered or the platform cannot tell.
+    pub app_unresponsive: bool,
 }
 
 /// The background action classes v1 distinguishes. Route order and trust are
@@ -127,6 +147,7 @@ pub mod refusal_codes {
     pub const SAME_PID_KEYBOARD_AMBIGUITY: &str = "same_pid_keyboard_ambiguity";
     pub const ELEMENT_OUTSIDE_TARGET_WINDOW: &str = "element_outside_target_window";
     pub const SCREEN_LOCKED: &str = "screen_locked";
+    pub const APP_UNRESPONSIVE: &str = "app_unresponsive";
 }
 
 /// Shown with every `screen_locked` refusal: what happened and how to keep it
@@ -203,7 +224,8 @@ fn refuse(
 /// - a target absent from fresh `AXWindows` (off-Space or AX-unresolved) is
 ///   observation-only;
 /// - an addressed element must prove ancestry to the requested window for
-///   every route, including semantic AX;
+///   every route, including semantic AX; an element proven only for semantic
+///   AX (it draws in a window of its own) refuses every other route;
 /// - semantic AX actions remain available for minimized/hidden targets;
 /// - the routed pointer requires a visible (possibly occluded) target; and
 /// - process-scoped keyboard additionally requires that the target is the
@@ -254,8 +276,39 @@ pub fn decide_background_input(
         );
     }
 
+    // A blocked application answers no accessibility request, so the element
+    // and window checks below would fail on missing facts and point the
+    // caller at the wrong fix (re-snapshot, or go foreground). Foreground
+    // delivery cannot reach it either, so there is no route to advise.
+    if facts.app_unresponsive {
+        return refuse(
+            refusal_codes::APP_UNRESPONSIVE,
+            format!(
+                "pid {} is not answering accessibility requests: its main thread is busy \
+                 or blocked, so no input can reach window {} until it recovers. Wait and \
+                 retry; if it stays frozen, the app itself needs attention",
+                target.pid, target.window_id
+            ),
+            None,
+        );
+    }
+
     match facts.element {
         ElementAncestry::NotAddressed | ElementAncestry::ProvenDescendant => {}
+        ElementAncestry::ProvenSemanticOnly if action == BackgroundAction::AxSemantic => {}
+        ElementAncestry::ProvenSemanticOnly => {
+            return refuse(
+                refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW,
+                format!(
+                    "the addressed element is listed by window {} but draws in a window \
+                     of its own (a pop-up menu), so pointer and key input routed to window \
+                     {} cannot reach it; act on it by element (click or set_value with its \
+                     element_token)",
+                    target.window_id, target.window_id
+                ),
+                Some("accessibility"),
+            );
+        }
         ElementAncestry::OutsideTargetWindow | ElementAncestry::Unproven => {
             return refuse(
                 refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW,
@@ -355,6 +408,66 @@ pub fn decide_background_input(
     }
 }
 
+/// Decide one background action for a caller that opted in to keyboard input
+/// under a lock (`locked_input`). While the session is locked, pid-routed keys
+/// to a window WindowServer attributes to the pid execute when that window is
+/// on screen, no other on-screen window of the pid could hold the keys, and no
+/// element is addressed. The lock hides the window from accessibility and no
+/// window can be made key, so the keys reach the app's key window as it was
+/// before the lock. Every other action, and any unlocked state, decides as
+/// [`decide_background_input`].
+pub fn decide_background_input_under_lock(
+    target: ExactWindowTarget,
+    facts: &BackgroundTargetFacts,
+    action: BackgroundAction,
+) -> BackgroundInputDecision {
+    if !(facts.screen_locked
+        && action.is_pid_keyboard()
+        && facts.window_server == WindowServerOwnership::SamePid)
+    {
+        return decide_background_input(target, facts, action);
+    }
+    if facts.element != ElementAncestry::NotAddressed {
+        return refuse(
+            refusal_codes::SCREEN_LOCKED,
+            format!(
+                "locked_input cannot address an element: the lock hides window {} from \
+                 accessibility, so the element cannot be proven or focused. Address the \
+                 window alone, or unlock the Mac",
+                target.window_id
+            ),
+            None,
+        );
+    }
+    match facts.locked_on_screen_siblings {
+        Some(0) => BackgroundInputDecision::Execute {
+            verification: TargetBoundVerification {
+                window_id: target.window_id,
+            },
+        },
+        Some(siblings) => refuse(
+            refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY,
+            format!(
+                "pid {} has {siblings} other on-screen window(s); under the lock no window \
+                 can be made key, so locked_input keys could reach one of them instead of \
+                 window {}. Close the other windows, or unlock the Mac",
+                target.pid, target.window_id
+            ),
+            None,
+        ),
+        None => refuse(
+            refusal_codes::SCREEN_LOCKED,
+            format!(
+                "WindowServer does not list window {} on screen (minimized, hidden or on \
+                 another Space), so locked_input keys would reach another window. Unlock \
+                 the Mac",
+                target.window_id
+            ),
+            None,
+        ),
+    }
+}
+
 /// The exact-window resolution string reported by the read-only capability
 /// section.
 fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
@@ -362,6 +475,7 @@ fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
         WindowServerOwnership::NotFound => "not_found",
         WindowServerOwnership::ForeignPid { .. } => "owner_mismatch",
         WindowServerOwnership::SamePid if facts.screen_locked => "screen_locked",
+        WindowServerOwnership::SamePid if facts.app_unresponsive => "app_unresponsive",
         WindowServerOwnership::SamePid if facts.ax_window_present => "matched",
         WindowServerOwnership::SamePid => "ax_unresolved",
     }
@@ -374,11 +488,18 @@ fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
 /// proven, not that a future call is guaranteed to succeed; every action
 /// revalidates instead of trusting this report. The report contains no window
 /// titles, control values, or private symbol addresses.
+///
+/// `keyboard_action` is the class the platform's window-addressed keyboard
+/// tools are gated as (`ExactWindowKeys` where the key-window transport
+/// exists, else `GenericKey`), so the `pid_keyboard` route reports what those
+/// tools would decide rather than a stricter class they never use.
 pub fn background_input_capability_report(
     target: ExactWindowTarget,
     facts: &BackgroundTargetFacts,
+    keyboard_action: BackgroundAction,
     one_shot_capture_available: Option<bool>,
 ) -> Value {
+    debug_assert!(keyboard_action.is_pid_keyboard());
     let route_entry = |route: &str, action: BackgroundAction| -> Value {
         match decide_background_input(target, facts, action) {
             BackgroundInputDecision::Execute { .. } => {
@@ -398,7 +519,7 @@ pub fn background_input_capability_report(
         "routes": [
             route_entry("accessibility", BackgroundAction::AxSemantic),
             route_entry("window_pointer", BackgroundAction::WindowPointer),
-            route_entry("pid_keyboard", BackgroundAction::GenericKey),
+            route_entry("pid_keyboard", keyboard_action),
         ],
         "observation": {
             "one_shot_capture": match one_shot_capture_available {
@@ -429,6 +550,8 @@ mod tests {
             competing_keyboard_destinations: 0,
             element: ElementAncestry::NotAddressed,
             screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
         }
     }
 
@@ -682,6 +805,43 @@ mod tests {
         assert!(decide_background_input(TARGET, &facts, BackgroundAction::AxSemantic).is_execute());
     }
 
+    /// A Catalyst pop-up menu item is listed by the window but draws in its
+    /// own: a semantic AX action reaches it, routed pointer and keys do not.
+    #[test]
+    fn semantic_only_element_admits_only_semantic_ax() {
+        let facts = BackgroundTargetFacts {
+            element: ElementAncestry::ProvenSemanticOnly,
+            ..matched_facts()
+        };
+        assert!(decide_background_input(TARGET, &facts, BackgroundAction::AxSemantic).is_execute());
+        for action in [
+            BackgroundAction::WindowPointer,
+            BackgroundAction::InsertText,
+            BackgroundAction::GenericKey,
+            BackgroundAction::ExactWindowKeys,
+        ] {
+            match decide_background_input(TARGET, &facts, action) {
+                BackgroundInputDecision::Refuse(refusal) => {
+                    assert_eq!(refusal.code, refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW);
+                    assert_eq!(refusal.advice, Some("accessibility"), "{action:?}");
+                }
+                other => panic!("{action:?} expected a refusal, got {other:?}"),
+            }
+        }
+        let off_space = BackgroundTargetFacts {
+            ax_window_present: false,
+            ..facts
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &off_space,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED
+        );
+    }
+
     /// Refusal precedence: exactness failures are reported before state or
     /// cardinality failures so the caller fixes the most fundamental fact.
     #[test]
@@ -694,6 +854,8 @@ mod tests {
             competing_keyboard_destinations: 3,
             element: ElementAncestry::OutsideTargetWindow,
             screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
         };
         assert_eq!(
             code_of(decide_background_input(
@@ -743,7 +905,12 @@ mod tests {
 
     #[test]
     fn capability_report_shape_is_stable() {
-        let report = background_input_capability_report(TARGET, &matched_facts(), Some(true));
+        let report = background_input_capability_report(
+            TARGET,
+            &matched_facts(),
+            BackgroundAction::GenericKey,
+            Some(true),
+        );
         assert_eq!(report["exact_window"]["status"], "matched");
         assert_eq!(report["exact_window"]["pid"], 42);
         assert_eq!(report["exact_window"]["window_id"], 700);
@@ -761,7 +928,12 @@ mod tests {
             ax_window_present: false,
             ..matched_facts()
         };
-        let report = background_input_capability_report(TARGET, &facts, Some(false));
+        let report = background_input_capability_report(
+            TARGET,
+            &facts,
+            BackgroundAction::GenericKey,
+            Some(false),
+        );
         assert_eq!(report["exact_window"]["status"], "ax_unresolved");
         for route in report["routes"].as_array().unwrap() {
             assert_eq!(route["status"], "refused");
@@ -773,7 +945,12 @@ mod tests {
             competing_keyboard_destinations: 1,
             ..matched_facts()
         };
-        let report = background_input_capability_report(TARGET, &two_windows, None);
+        let report = background_input_capability_report(
+            TARGET,
+            &two_windows,
+            BackgroundAction::GenericKey,
+            None,
+        );
         assert_eq!(report["routes"][0]["status"], "available");
         assert_eq!(report["routes"][2]["status"], "refused");
         assert_eq!(
@@ -781,6 +958,56 @@ mod tests {
             refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY
         );
         assert_eq!(report["observation"]["one_shot_capture"], "unknown");
+    }
+
+    /// #4241: Chrome with one browser window and its omnibox popup open. The
+    /// popup is a second same-pid destination, so the generic class refuses,
+    /// but window-addressed keyboard tools are gated as `ExactWindowKeys`
+    /// where that transport exists. The report must say what those tools
+    /// will do, not send the agent to foreground for nothing.
+    #[test]
+    fn capability_report_judges_pid_keyboard_as_the_tools_gate_it() {
+        let popup_open = BackgroundTargetFacts {
+            competing_keyboard_destinations: 1,
+            ..matched_facts()
+        };
+        let exact = background_input_capability_report(
+            TARGET,
+            &popup_open,
+            BackgroundAction::ExactWindowKeys,
+            Some(true),
+        );
+        assert_eq!(exact["routes"][2]["route"], "pid_keyboard");
+        assert_eq!(exact["routes"][2]["status"], "available");
+
+        let generic = background_input_capability_report(
+            TARGET,
+            &popup_open,
+            BackgroundAction::GenericKey,
+            Some(true),
+        );
+        assert_eq!(generic["routes"][2]["status"], "refused");
+        assert_eq!(
+            generic["routes"][2]["reason"],
+            refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY
+        );
+
+        // The exact-window class still reports every other guard.
+        let minimized = BackgroundTargetFacts {
+            target_minimized: Some(true),
+            ..popup_open
+        };
+        let report = background_input_capability_report(
+            TARGET,
+            &minimized,
+            BackgroundAction::ExactWindowKeys,
+            Some(true),
+        );
+        assert_eq!(report["routes"][2]["status"], "refused");
+        assert_eq!(
+            report["routes"][2]["reason"],
+            refusal_codes::MINIMIZED_OR_HIDDEN
+        );
     }
 
     /// A locked session (screen saver or display sleep) empties every app's
@@ -805,7 +1032,12 @@ mod tests {
                 BackgroundInputDecision::Execute { .. } => panic!("{action:?} must refuse"),
             }
         }
-        let report = background_input_capability_report(TARGET, &facts, Some(true));
+        let report = background_input_capability_report(
+            TARGET,
+            &facts,
+            BackgroundAction::GenericKey,
+            Some(true),
+        );
         assert_eq!(report["exact_window"]["status"], "screen_locked");
         for route in report["routes"].as_array().unwrap() {
             assert_eq!(route["reason"], refusal_codes::SCREEN_LOCKED);
@@ -828,6 +1060,174 @@ mod tests {
                 BackgroundAction::AxSemantic
             )),
             refusal_codes::WINDOW_NOT_FOUND
+        );
+    }
+
+    /// #9253: a frozen app made every AX fact read as missing, so a click by
+    /// element was refused as `element_outside_target_window` and a click by
+    /// pixel as `off_space_or_ax_unresolved` (advising foreground, which also
+    /// failed). The refusal now names the cause and advises no route.
+    #[test]
+    fn an_unresponsive_app_is_refused_as_unresponsive_before_element_or_scope() {
+        let frozen = BackgroundTargetFacts {
+            ax_window_present: false,
+            target_minimized: None,
+            app_hidden: None,
+            element: ElementAncestry::Unproven,
+            app_unresponsive: true,
+            ..matched_facts()
+        };
+        for action in [
+            BackgroundAction::AxSemantic,
+            BackgroundAction::WindowPointer,
+            BackgroundAction::InsertText,
+            BackgroundAction::GenericKey,
+            BackgroundAction::ExactWindowKeys,
+        ] {
+            let decision = decide_background_input(TARGET, &frozen, action);
+            let BackgroundInputDecision::Refuse(refusal) = decision else {
+                panic!("{action:?} must be refused, got {decision:?}");
+            };
+            assert_eq!(refusal.code, refusal_codes::APP_UNRESPONSIVE, "{action:?}");
+            assert_eq!(refusal.advice, None, "no route reaches a frozen app");
+            assert!(refusal
+                .reason
+                .contains("not answering accessibility requests"));
+        }
+        // With no element addressed it still outranks the off-Space refusal.
+        let unaddressed = BackgroundTargetFacts {
+            element: ElementAncestry::NotAddressed,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &unaddressed,
+                BackgroundAction::WindowPointer
+            )),
+            refusal_codes::APP_UNRESPONSIVE
+        );
+        // Stale/foreign windows and a locked screen are still named first.
+        let gone = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::NotFound,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &gone,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::WINDOW_NOT_FOUND
+        );
+        let locked = BackgroundTargetFacts {
+            screen_locked: true,
+            ..frozen.clone()
+        };
+        assert_eq!(
+            code_of(decide_background_input(
+                TARGET,
+                &locked,
+                BackgroundAction::AxSemantic
+            )),
+            refusal_codes::SCREEN_LOCKED
+        );
+        let report = background_input_capability_report(
+            TARGET,
+            &frozen,
+            BackgroundAction::GenericKey,
+            Some(true),
+        );
+        assert_eq!(report["exact_window"]["status"], "app_unresponsive");
+        for route in report["routes"].as_array().unwrap() {
+            assert_eq!(route["reason"], "app_unresponsive", "{route}");
+        }
+    }
+
+    #[test]
+    fn locked_input_lets_only_pid_keys_to_a_sole_on_screen_window_through_a_lock() {
+        let locked = BackgroundTargetFacts {
+            screen_locked: true,
+            ax_window_present: false,
+            target_minimized: None,
+            app_hidden: None,
+            locked_on_screen_siblings: Some(0),
+            ..matched_facts()
+        };
+        for action in [
+            BackgroundAction::InsertText,
+            BackgroundAction::GenericKey,
+            BackgroundAction::ExactWindowKeys,
+        ] {
+            assert!(
+                decide_background_input_under_lock(TARGET, &locked, action).is_execute(),
+                "{action:?}"
+            );
+            let sibling = BackgroundTargetFacts {
+                locked_on_screen_siblings: Some(1),
+                ..locked.clone()
+            };
+            assert_eq!(
+                code_of(decide_background_input_under_lock(TARGET, &sibling, action)),
+                refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY,
+                "{action:?}"
+            );
+            let off_screen = BackgroundTargetFacts {
+                locked_on_screen_siblings: None,
+                ..locked.clone()
+            };
+            assert_eq!(
+                code_of(decide_background_input_under_lock(
+                    TARGET,
+                    &off_screen,
+                    action
+                )),
+                refusal_codes::SCREEN_LOCKED,
+                "{action:?}"
+            );
+            let element = BackgroundTargetFacts {
+                element: ElementAncestry::Unproven,
+                ..locked.clone()
+            };
+            assert_eq!(
+                code_of(decide_background_input_under_lock(TARGET, &element, action)),
+                refusal_codes::SCREEN_LOCKED,
+                "{action:?}"
+            );
+        }
+        for action in [
+            BackgroundAction::AxSemantic,
+            BackgroundAction::WindowPointer,
+        ] {
+            assert_eq!(
+                code_of(decide_background_input_under_lock(TARGET, &locked, action)),
+                refusal_codes::SCREEN_LOCKED,
+                "{action:?}"
+            );
+        }
+        let foreign = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::ForeignPid { owner_pid: 9 },
+            ..locked
+        };
+        assert_eq!(
+            code_of(decide_background_input_under_lock(
+                TARGET,
+                &foreign,
+                BackgroundAction::InsertText
+            )),
+            refusal_codes::OWNER_PID_MISMATCH
+        );
+        let unlocked_two_windows = BackgroundTargetFacts {
+            competing_keyboard_destinations: 1,
+            ..matched_facts()
+        };
+        assert_eq!(
+            code_of(decide_background_input_under_lock(
+                TARGET,
+                &unlocked_two_windows,
+                BackgroundAction::InsertText
+            )),
+            refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY
         );
     }
 }
