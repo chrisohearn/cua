@@ -32,7 +32,14 @@ import {
   type NativeAccessibilitySource,
   type TextMethod,
 } from './sources.js';
-import { redactToken, type HistoryEntry, type Outcome, type Task, type TaskParameter, type TaskSources } from './tasks.js';
+import {
+  redactToken,
+  type HistoryEntry,
+  type Outcome,
+  type Task,
+  type TaskParameter,
+  type TaskSources,
+} from './tasks.js';
 
 export const MAX_EXECUTABLE_CANDIDATES = 24;
 const MAX_HISTORY = 16;
@@ -59,8 +66,27 @@ export const NATIVE_RESERVED: readonly Candidate[] = [
 
 // Words too common to make a control relevant to a goal (#4312).
 const RELEVANCE_STOPWORDS = new Set([
-  'the', 'and', 'then', 'once', 'per', 'step', 'stop', 'into', 'with', 'for', 'from',
-  'this', 'that', 'its', 'each', 'exactly', 'starts', 'set', 'option', 'field', 'button',
+  'the',
+  'and',
+  'then',
+  'once',
+  'per',
+  'step',
+  'stop',
+  'into',
+  'with',
+  'for',
+  'from',
+  'this',
+  'that',
+  'its',
+  'each',
+  'exactly',
+  'starts',
+  'set',
+  'option',
+  'field',
+  'button',
 ]);
 
 function relevanceWords(text: string): Set<string> {
@@ -120,10 +146,17 @@ export class AppStateOracle {
     } catch (error) {
       throw new OracleError(`app state is unreadable: ${(error as Error).name}`);
     }
-    if (!state || typeof state !== 'object' || (state as Record<string, unknown>).schema !== this.schema) {
+    if (
+      !state ||
+      typeof state !== 'object' ||
+      (state as Record<string, unknown>).schema !== this.schema
+    ) {
       throw new OracleError('app state has an unexpected schema');
     }
-    if (this.expectedPid !== undefined && (state as Record<string, unknown>).pid !== this.expectedPid) {
+    if (
+      this.expectedPid !== undefined &&
+      (state as Record<string, unknown>).pid !== this.expectedPid
+    ) {
       throw new OracleError('app state belongs to a different process');
     }
     return state as Record<string, unknown>;
@@ -191,7 +224,12 @@ export function compose(
   }
   return {
     candidates: [...kept, ...reserved],
-    stats: { sources: counts, duplicates, risk_excluded: riskExcluded, dropped: merged.length - kept.length },
+    stats: {
+      sources: counts,
+      duplicates,
+      risk_excluded: riskExcluded,
+      dropped: merged.length - kept.length,
+    },
   };
 }
 
@@ -252,7 +290,14 @@ export type NativeTaskSpec = Readonly<{
   mockPreferences?: readonly string[];
   steps?: readonly TaskStep[];
   capOrder?: CapOrder;
+  intermediateEffect?: IntermediateEffectPredicate | null;
 }>;
+
+export type IntermediateEffectPredicate = (
+  candidateId: string,
+  preOracle: Record<string, unknown> | null | undefined,
+  currentOracle: Record<string, unknown>
+) => boolean | null;
 
 export class NativeTask implements Task {
   readonly id: string;
@@ -282,6 +327,7 @@ export class NativeTask implements Task {
    * order, as before. Both present the kept candidates in element order.
    */
   readonly capOrder: CapOrder;
+  readonly intermediateEffect?: IntermediateEffectPredicate | null;
   /** The oracle is polled after every action, so no candidate is special. */
   readonly completionCandidateIds: ReadonlySet<string> = new Set();
 
@@ -302,6 +348,7 @@ export class NativeTask implements Task {
     this.mockPreferences = spec.mockPreferences ?? [];
     this.steps = spec.steps ?? [];
     this.capOrder = spec.capOrder ?? 'relevance';
+    this.intermediateEffect = spec.intermediateEffect ?? null;
     if (this.capOrder !== 'relevance' && this.capOrder !== 'depth_first') {
       throw new Error('capOrder must be relevance or depth_first');
     }
@@ -312,8 +359,10 @@ export class NativeTask implements Task {
         throw new Error('parameter names must match [a-z][a-z0-9_]{0,7}');
       }
     }
-    if (!Number.isInteger(this.maxSteps) || this.maxSteps < 1) throw new Error('maxSteps must be positive');
-    if (this.steps.length > MAX_PROGRESS) throw new Error(`a task declares at most ${MAX_PROGRESS} steps`);
+    if (!Number.isInteger(this.maxSteps) || this.maxSteps < 1)
+      throw new Error('maxSteps must be positive');
+    if (this.steps.length > MAX_PROGRESS)
+      throw new Error(`a task declares at most ${MAX_PROGRESS} steps`);
     for (const taskStep of this.steps) {
       const times = taskStep.times ?? 1;
       if (!Number.isInteger(times) || times < 1 || times > MAX_PROGRESS_COUNT) {
@@ -391,11 +440,17 @@ export class NativeTask implements Task {
       const noun = native.roleClass === 'toggle' ? 'switch' : 'checkbox';
       return `Toggle the ${noun} ${label}. It is currently ${now}; afterward it will be ${after}.`;
     }
-    if (native.action === 'select') return `Select the radio option ${label}. It is currently not selected.`;
+    if (native.action === 'select')
+      return `Select the radio option ${label}. It is currently not selected.`;
     if (native.action === 'open_menu') {
       return `Open the pop-up menu ${label}. Its options become candidates on the next observation.`;
     }
-    const noun = native.roleClass === 'menu_item' ? 'menu item' : native.roleClass === 'link' ? 'link' : 'button';
+    const noun =
+      native.roleClass === 'menu_item'
+        ? 'menu item'
+        : native.roleClass === 'link'
+          ? 'link'
+          : 'button';
     return `Press the ${noun} labeled ${label}.`;
   }
 
@@ -415,7 +470,12 @@ export class NativeTask implements Task {
         id = `${id}:foreground`;
         description +=
           ' Use foreground delivery, which activates the window, because Driver refused background delivery for this region.';
-        source = new VisualRegionSource(visual.observation, 'foreground', visual.captureBound, visual.minConfidence);
+        source = new VisualRegionSource(
+          visual.observation,
+          'foreground',
+          visual.captureBound,
+          visual.minConfidence
+        );
       }
       const candidate = source.click(control, id, description);
       if (candidate) {
@@ -440,7 +500,8 @@ export class NativeTask implements Task {
     const goalWords = relevanceWords(this.goal);
     return (candidate) => {
       if (declared.has(candidate.id.replace(/:foreground$/, ''))) return 0;
-      for (const word of relevanceWords(labels[candidate.id] ?? '')) if (goalWords.has(word)) return 1;
+      for (const word of relevanceWords(labels[candidate.id] ?? ''))
+        if (goalWords.has(word)) return 1;
       return 2;
     };
   }
@@ -501,7 +562,9 @@ export class NativeTask implements Task {
   }
 
   stateSummary(sources: TaskSources): Readonly<Record<string, string>> {
-    return Object.fromEntries((sources.ax?.controls ?? []).map((control) => [control.id, elementState(control)]));
+    return Object.fromEntries(
+      (sources.ax?.controls ?? []).map((control) => [control.id, elementState(control)])
+    );
   }
 
   historyEntry(
@@ -518,7 +581,10 @@ export class NativeTask implements Task {
           ? 'took no action and requested a fresh observation'
           : (options.outcome ?? 'completed');
     const performed =
-      !options.stale && refusal === undefined && candidateId !== 'reobserve' && candidateId !== 'abstain';
+      !options.stale &&
+      refusal === undefined &&
+      candidateId !== 'reobserve' &&
+      candidateId !== 'abstain';
     return {
       step,
       selected_id: candidateId,
@@ -555,7 +621,8 @@ export class NativeTask implements Task {
     const pending = (taskStep.afterPrevious === false ? [] : this.steps.slice(0, index))
       .filter((earlier) => (counts[earlier.candidateId] ?? 0) < (earlier.times ?? 1))
       .map((earlier) => earlier.description);
-    if (pending.length) return ` The task requires this only after: ${pending.join('; ')} (not done yet).`;
+    if (pending.length)
+      return ` The task requires this only after: ${pending.join('; ')} (not done yet).`;
     return ` The task still requires this ${times - (counts[base] ?? 0)} more time(s).`;
   }
 
@@ -581,7 +648,8 @@ export function visualFallbackReason(
   nativeCount: number
 ): string | undefined {
   const ax = sources.ax;
-  if (!ax || !task.allowedActions.has('visual_click') || !task.visualTargets.length) return undefined;
+  if (!ax || !task.allowedActions.has('visual_click') || !task.visualTargets.length)
+    return undefined;
   const observation = ax.observation;
   if (!observation.captureId) return undefined;
   if (observation.degradedReason?.startsWith('ax_tree_empty')) return 'tree_empty';
@@ -593,7 +661,8 @@ export function visualFallbackReason(
   }
   if (nativeCount === 0) return 'no_native_candidates';
   const labels = new Set(ax.controls.map((control) => control.label.toLowerCase()));
-  if (task.visualTargets.some((target) => !labels.has(target.toLowerCase()))) return 'target_without_element';
+  if (task.visualTargets.some((target) => !labels.has(target.toLowerCase())))
+    return 'target_without_element';
   return undefined;
 }
 
@@ -609,7 +678,8 @@ export function nativeChoiceRequest(
   history: readonly HistoryEntry[]
 ): Record<string, unknown> {
   const observation = sources.ax?.observation;
-  if (!observation?.captureId) throw new Error('a native request needs an observation with a capture_id');
+  if (!observation?.captureId)
+    throw new Error('a native request needs an observation with a capture_id');
   const regions = (sources.visual?.observation.regions ?? []).map((region) =>
     task.redact({
       id: region.id,
@@ -628,7 +698,9 @@ export function nativeChoiceRequest(
     snapshot_id: observation.snapshotId ?? null,
     regions,
     elements: step.elements.map((item) => task.redact(item)),
-    history: history.slice(-MAX_HISTORY).map((item) => ({ selected_id: item.selected_id, outcome: item.outcome })),
+    history: history
+      .slice(-MAX_HISTORY)
+      .map((item) => ({ selected_id: item.selected_id, outcome: item.outcome })),
     candidates: step.candidates.map((candidate) => ({
       id: candidate.id,
       description: task.redact(candidate.description + task.stepNote(candidate.id, history)),
@@ -701,7 +773,8 @@ export const TASK_KINDS = ['counter', 'save-note', 'choose-size'] as const;
 
 // The cross-platform visual-only canvas has no accessibility tree, so it is not
 // a form harness: it has one task, reached only through the visual fallback.
-export type TaskHarness = Omit<HarnessSpec, 'platform'> & Readonly<{ platform: HarnessSpec['platform'] | 'any' }>;
+export type TaskHarness = Omit<HarnessSpec, 'platform'> &
+  Readonly<{ platform: HarnessSpec['platform'] | 'any' }>;
 
 export const CANVAS: TaskHarness = {
   name: 'canvas',
@@ -717,7 +790,8 @@ export const CANVAS_TARGET = 'Cancel';
 export const CANVAS_MAX_DEPTH = 1;
 export const CANVAS_MIN_CONFIDENCE = 0.8;
 
-export const harnessTaskIds = (harness: string): string[] => TASK_KINDS.map((kind) => `${harness}-${kind}`);
+export const harnessTaskIds = (harness: string): string[] =>
+  TASK_KINDS.map((kind) => `${harness}-${kind}`);
 export const APPKIT_TASK_IDS = harnessTaskIds('appkit');
 export const NATIVE_TASK_IDS = [...Object.keys(HARNESSES).flatMap(harnessTaskIds), CANVAS_TASK_ID];
 
@@ -734,7 +808,11 @@ export function splitTaskId(taskId: string): [TaskHarness, TaskKind] {
 
 export type HarnessTaskOptions = { pid?: number; noteText?: string; allowForeground?: boolean };
 
-export function nativeTask(taskId: string, statePath: string, options: HarnessTaskOptions = {}): NativeTask {
+export function nativeTask(
+  taskId: string,
+  statePath: string,
+  options: HarnessTaskOptions = {}
+): NativeTask {
   const [harness, kind] = splitTaskId(taskId);
   const oracle = new AppStateOracle(statePath, harness.stateSchema, options.pid);
   const scope: WindowScope = {
@@ -781,8 +859,13 @@ export function nativeTask(taskId: string, statePath: string, options: HarnessTa
       maxSteps: COUNTER_TARGET + 3,
       mockPreferences: ['ax:button:increment'],
       steps: [
-        { description: 'Press the button labeled "Increment"', candidateId: 'ax:button:increment', times: COUNTER_TARGET },
+        {
+          description: 'Press the button labeled "Increment"',
+          candidateId: 'ax:button:increment',
+          times: COUNTER_TARGET,
+        },
       ],
+      intermediateEffect: counterIntermediateEffect,
     });
   }
   if (kind === 'save-note') {
@@ -821,13 +904,88 @@ export function nativeTask(taskId: string, statePath: string, options: HarnessTa
     steps: [
       { description: 'Select the radio option "Large"', candidateId: 'ax:radio:large' },
       // The oracle accepts either order, so neither step waits for the other.
-      { description: 'Toggle the checkbox "I agree"', candidateId: 'ax:checkbox:i-agree', afterPrevious: false },
+      {
+        description: 'Toggle the checkbox "I agree"',
+        candidateId: 'ax:checkbox:i-agree',
+        afterPrevious: false,
+      },
     ],
+    intermediateEffect: chooseSizeIntermediateEffect,
   });
 }
 
+export const TARGET_SIZE = 'large';
+
+export function hasDeclaredStepsRemaining(
+  task: NativeTask,
+  history?: readonly HistoryEntry[] | null
+): boolean {
+  if (!task.steps || task.steps.length === 0 || !history) return false;
+  const counts = performedCounts(history);
+  return task.steps.some((step) => (counts[step.candidateId] ?? 0) < (step.times ?? 1));
+}
+
+function counterIntermediateEffect(
+  candidateId: string,
+  preOracle: Record<string, unknown> | null | undefined,
+  currentOracle: Record<string, unknown>
+): boolean | null {
+  if (candidateId === 'ax:button:increment') {
+    if (!preOracle) return false;
+    const preCounter = preOracle.counter;
+    const currCounter = currentOracle.counter;
+    if (
+      typeof preCounter === 'number' &&
+      typeof currCounter === 'number' &&
+      Number.isInteger(preCounter) &&
+      Number.isInteger(currCounter) &&
+      Number.isFinite(preCounter) &&
+      Number.isFinite(currCounter)
+    ) {
+      return currCounter === preCounter + 1;
+    }
+    return false;
+  }
+  return null;
+}
+
+function chooseSizeIntermediateEffect(
+  candidateId: string,
+  preOracle: Record<string, unknown> | null | undefined,
+  currentOracle: Record<string, unknown>
+): boolean | null {
+  if (candidateId === 'ax:radio:large') {
+    return currentOracle.size === TARGET_SIZE;
+  }
+  return null;
+}
+
+/**
+ * Return whether candidateId produced its expected intermediate app effect.
+ *
+ * Returns:
+ *   true: supported intermediate action whose expected effect is satisfied.
+ *   false: supported intermediate action whose expected effect has not yet appeared.
+ *   null: action has no supported intermediate oracle predicate (retains full polling).
+ */
+export function checkIntermediateEffect(
+  task: NativeTask,
+  candidateId: string | null | undefined,
+  preOracle: Record<string, unknown> | null | undefined,
+  currentOracle: Record<string, unknown>
+): boolean | null {
+  if (!candidateId || !task.intermediateEffect) return null;
+  // A foreground retry performs the same step, so it owes the same effect.
+  const base = candidateId.replace(/:foreground$/, '');
+  return task.intermediateEffect(base, preOracle, currentOracle);
+}
+
 /** Build one AppKit harness task (kept for Phase 1 callers). */
-export function appkitTask(taskId: string, statePath: string, options: HarnessTaskOptions = {}): NativeTask {
+export function appkitTask(
+  taskId: string,
+  statePath: string,
+  options: HarnessTaskOptions = {}
+): NativeTask {
   if (!APPKIT_TASK_IDS.includes(taskId)) throw new Error(`unknown AppKit task: ${taskId}`);
   return nativeTask(taskId, statePath, options);
 }

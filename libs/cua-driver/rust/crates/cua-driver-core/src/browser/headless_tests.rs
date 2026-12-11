@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Driver-owned headless route: prepare → bind by opaque anchor → typed DOM
 //! work, against the mock CDP endpoint. The platform below fails every
 //! native-window, compositor, focus, and visual call, so these tests prove the
@@ -509,11 +512,14 @@ async fn headless_mutation_refuses_after_identity_endpoint_or_session_drift() {
     let session = unique("headless-drift");
     let (_, target, tab, profile, pid) = bound(&h, &session).await;
 
+    // PID reuse ends driver ownership before the endpoint is contacted.
+    let calls = h.state.lock().unwrap().calls.len();
     h.platform.start_time.store(2, Ordering::SeqCst);
     assert_eq!(
         refusal_code(&navigate(&h, &session, &target, &tab).await),
-        "browser_binding_stale"
+        "browser_consent_required"
     );
+    assert_eq!(h.state.lock().unwrap().calls.len(), calls);
     h.platform.start_time.store(1, Ordering::SeqCst);
     let ok = navigate(&h, &session, &target, &tab).await;
     assert_eq!(structured(&ok)["status"], "ok", "{}", structured(&ok));

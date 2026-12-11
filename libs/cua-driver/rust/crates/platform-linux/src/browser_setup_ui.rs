@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Exact Linux AT-SPI setup for Chromium existing-profile attachment.
 
 use std::time::{Duration, Instant};
@@ -12,6 +15,8 @@ use cua_driver_core::browser::{
 };
 
 use crate::atspi::{native::ObjectRef, AtspiNode, AtspiTreeResult};
+use crate::interaction::{session_policy, with_target_foreground};
+use crate::routes::LinuxPointer as _;
 use crate::wayland::hyprland_input::{self, Action, ActionCancellation};
 
 /// Invocation-scoped input authority. Only the platform adapter can construct it
@@ -532,8 +537,9 @@ impl SetupInput {
                 self.cancellation.clone(),
             )?);
         }
-        with_target_foreground(pid, window_id, || {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        with_target_foreground(pid, window_id, session_policy().setup, || {
+            self.check()?;
+            if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
                 let mut keys = modifiers
                     .iter()
                     .map(|value| (*value).to_owned())
@@ -575,27 +581,58 @@ fn role_is(node: &AtspiNode, accepted: &[&str]) -> bool {
     accepted.iter().any(|candidate| role == *candidate)
 }
 
+/// The browser's own editable fields: native (outside every web document),
+/// actionable and enabled. Chromium localizes the omnibox name ("Address and
+/// search bar", "Adress- und Suchleiste", ...), so the field is found by
+/// structure, never by name.
+fn native_fields(nodes: &[AtspiNode]) -> impl Iterator<Item = &AtspiNode> {
+    nodes.iter().filter(|node| {
+        !node.in_web_content
+            && role_is(node, &["entry", "text"])
+            && !node.actions.is_empty()
+            && node.enabled != Some(false)
+            && node.element_index.is_some()
+    })
+}
+
+/// The URIs the rendered documents report through the AT-SPI Document
+/// interface. Chromium reports the committed page's URL there in every
+/// locale; unlike a title or an address field it names what is rendered.
+fn document_uris(nodes: &[AtspiNode]) -> Vec<&str> {
+    nodes
+        .iter()
+        .filter(|node| role_is(node, &["document web", "document frame"]))
+        .filter_map(|node| node.document_uri.as_deref())
+        .map(str::trim)
+        .filter(|uri| !uri.is_empty())
+        .collect()
+}
+
+/// `Some(true)` when the one reported document URI is the setup page's,
+/// `Some(false)` when the URIs name anything else, `None` when the browser
+/// reports none and older evidence has to decide.
+fn document_is_setup_page(
+    nodes: &[AtspiNode],
+    descriptor: &BrowserSetupDescriptor,
+) -> Option<bool> {
+    match document_uris(nodes).as_slice() {
+        [] => None,
+        [uri] => Some(uri.eq_ignore_ascii_case(descriptor.document_url)),
+        _ => Some(false),
+    }
+}
+
 fn setup_page_proven(
     nodes: &[AtspiNode],
     descriptor: &BrowserSetupDescriptor,
     trusted_navigation: bool,
 ) -> bool {
-    let has_contradictory_address_bar = nodes.iter().any(|node| {
-        role_is(node, &["entry", "text"])
-            && field_equals(node, "Address and search bar")
-            && node.value.as_deref().is_some_and(|value| {
-                !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case(descriptor.setup_url)
-            })
+    let has_contradictory_address_bar = native_fields(nodes).any(|node| {
+        node.value.as_deref().is_some_and(|value| {
+            !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case(descriptor.setup_url)
+        })
     });
-    let exact_url = nodes.iter().any(|node| {
-        role_is(node, &["entry", "text"])
-            && field_equals(node, "Address and search bar")
-            && node
-                .value
-                .as_deref()
-                .or(node.name.as_deref())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case(descriptor.setup_url))
-    });
+    let exact_url = native_fields(nodes).any(|node| omnibox_holds_setup_url(node, descriptor));
     let exact_heading = nodes.iter().any(|node| {
         role_is(node, &["heading", "section", "static"])
             && field_equals(node, descriptor.page_heading)
@@ -607,8 +644,10 @@ fn setup_page_proven(
                 .iter()
                 .any(|title| field_equals(node, title))
     });
-    let exact_identity =
-        exact_url || (trusted_navigation && !has_contradictory_address_bar && exact_page);
+    let exact_identity = match document_is_setup_page(nodes, descriptor) {
+        Some(exact_document) => exact_document && !has_contradictory_address_bar,
+        None => exact_url || (trusted_navigation && !has_contradictory_address_bar && exact_page),
+    };
     exact_identity && exact_heading
 }
 
@@ -626,6 +665,7 @@ fn exact_setup_checkbox<'a>(
             role_is(node, &["check box", "checkbox"])
                 && field_equals(node, descriptor.checkbox_label)
                 && !node.actions.is_empty()
+                && node.enabled != Some(false)
                 && node.element_index.is_some()
         })
         .collect::<Vec<_>>();
@@ -641,27 +681,19 @@ fn exact_setup_checkbox<'a>(
 
 fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
     format!(
-        "the exact {} remote-debugging setup page did not become ready; on Linux, existing-profile setup requires the browser's complete AT-SPI tree (launch Chromium-family browsers with --force-renderer-accessibility, or use a screen reader that enables full renderer accessibility)",
+        "the exact {} remote-debugging setup page did not become ready; on Linux, existing-profile setup requires the browser's complete AT-SPI tree (turn the accessibility bus on and restart the browser, or launch it with --force-renderer-accessibility)",
         descriptor.product_name
     )
 }
 
-fn with_target_foreground<T>(
-    pid: u32,
-    window_id: u64,
-    body: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        if let Some(window) =
-            crate::wayland::sway_ipc::window_for_id(window_id).filter(|window| window.pid == pid)
-        {
-            crate::wayland::sway_ipc::with_focused_container(window.id, body)
+fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
+    with_target_foreground(pid, window_id, session_policy().setup, || {
+        if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+            crate::wayland::hotkey(window_id, &["ctrl".to_owned(), "w".to_owned()])
         } else {
-            crate::wayland::shell_helper::with_focused_window(pid, window_id, body)
+            crate::input::send_key_xtest("w", &["ctrl"])
         }
-    } else {
-        crate::input::with_x11_foreground(window_id, 80, body)
-    }
+    })
 }
 
 /// The exact address-and-search field of the approved window, or `None` while
@@ -672,14 +704,7 @@ fn exact_omnibox<'a>(
     nodes: &'a [AtspiNode],
     descriptor: &BrowserSetupDescriptor,
 ) -> Result<Option<&'a AtspiNode>, BrowserRefusal> {
-    let matches = nodes
-        .iter()
-        .filter(|node| {
-            role_is(node, &["entry", "text"])
-                && field_equals(node, "Address and search bar")
-                && node.element_index.is_some()
-        })
-        .collect::<Vec<_>>();
+    let matches = native_fields(nodes).collect::<Vec<_>>();
     match matches.as_slice() {
         [] => Ok(None),
         [node] => Ok(Some(*node)),
@@ -694,7 +719,6 @@ fn exact_omnibox<'a>(
 }
 
 /// Whether the omnibox currently holds exactly the fixed setup URL.
-#[cfg(test)]
 fn omnibox_holds_setup_url(node: &AtspiNode, descriptor: &BrowserSetupDescriptor) -> bool {
     node.value
         .as_deref()
@@ -872,41 +896,92 @@ impl CreatedTabProof {
     }
 }
 
+/// One input that puts the setup address in the focused omnibox.
+#[derive(Debug, PartialEq)]
+enum AddressInput<'a> {
+    /// `ctrl` plus a single letter, which carries no layout dependency.
+    Ctrl(&'static str),
+    /// Text typed on niri's own keymap.
+    Text(&'a str),
+}
+
+/// Replace the focused address field's contents with `url`, sending the
+/// inputs through `send` in one foreground transaction.
+///
+/// Chromium's AT-SPI bridge does not honour EditableText writes on the
+/// omnibox, so the accessibility set-value that macOS (`AXValue`) and
+/// Windows (`ValuePattern::SetValue`) rely on has no working counterpart
+/// here. Elsewhere the URL is pasted: the exact string arrives in one
+/// operation, with no per-keysym synthesis to be mistranslated by the active
+/// layout or dropped by a virtual-keyboard seat, and the clipboard's previous
+/// text is put back. That restore keeps only text, so on niri, whose
+/// keyboard types any character on its own keymap, the URL is typed and the
+/// user's clipboard is never read or written.
+fn enter_setup_url(
+    url: &str,
+    niri: bool,
+    clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
+    mut send: impl FnMut(&[AddressInput<'_>]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if niri {
+        return send(&[AddressInput::Ctrl("a"), AddressInput::Text(url)]);
+    }
+    let restore = clipboard.read_text().ok().flatten();
+    clipboard
+        .write_text(url.to_owned())
+        .map_err(|error| anyhow::anyhow!("could not stage the fixed setup URL: {error}"))?;
+    let paste = send(&[AddressInput::Ctrl("a"), AddressInput::Ctrl("v")]);
+    // The user's clipboard is theirs; put it back whether or not the paste took.
+    std::thread::sleep(Duration::from_millis(120));
+    if let Some(previous) = restore {
+        let _ = clipboard.write_text(previous);
+    }
+    paste
+}
+
 /// Navigate the approved window to its fixed setup page.
 ///
 /// Hyprland uses the existing exact-window, US-layout-guarded plugin route.
-/// Other backends retain their existing whole-value clipboard delivery. Every
-/// route still proves arrival at the fixed setup page before toggling anything.
+/// Niri types on its own keymap. Other sessions paste the whole URL.
+/// Every route proves arrival at the fixed setup page before toggling anything.
 fn trusted_setup_navigation(
     handle: &mut SetupUiHandle,
     initial: &AtspiTreeResult,
 ) -> anyhow::Result<()> {
     let (pid, window_id, descriptor) = (handle.pid, handle.window_id, handle.descriptor);
     let input = handle.input.clone();
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let wayland = crate::desktop::desktop() != crate::desktop::Desktop::X11;
 
-    // A shortcut acknowledgement is not tab ownership. Preserve every tab
-    // from a complete baseline and prove one new, uniquely selected object.
-    let baseline = browser_tabs(initial).map_err(|error| anyhow::anyhow!(error.message))?;
-    handle.hotkey("t", &["ctrl"])?;
-    let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
-    let mut proof = CreatedTabProof::default();
-    loop {
-        input.check()?;
-        let tree =
-            window_scoped_tree(pid, window_id).map_err(|error| anyhow::anyhow!(error.message))?;
-        let step = created_tab(&baseline, &tree).map_err(|error| anyhow::anyhow!(error.message))?;
-        if let Some(object) = proof.observe(step) {
-            handle.owned_setup_tab = Some(object);
-            handle.opened_setup_page = true;
-            break;
+    if input.hyprland {
+        // A shortcut acknowledgement is not tab ownership. Preserve every tab
+        // from a complete baseline and prove one new, uniquely selected object.
+        let baseline = browser_tabs(initial).map_err(|error| anyhow::anyhow!(error.message))?;
+        handle.hotkey("t", &["ctrl"])?;
+        let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
+        let mut proof = CreatedTabProof::default();
+        loop {
+            input.check()?;
+            let tree = window_scoped_tree(pid, window_id)
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+            let step =
+                created_tab(&baseline, &tree).map_err(|error| anyhow::anyhow!(error.message))?;
+            if let Some(object) = proof.observe(step) {
+                handle.owned_setup_tab = Some(object);
+                handle.opened_setup_page = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("{}", proof.timeout_message());
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        if Instant::now() >= deadline {
-            anyhow::bail!("{}", proof.timeout_message());
-        }
+        handle.owned_hotkey("l", &["ctrl"])?;
+    } else {
+        handle.hotkey("t", &["ctrl"])?;
+        handle.opened_setup_page = true;
         std::thread::sleep(Duration::from_millis(100));
+        handle.hotkey("l", &["ctrl"])?;
     }
-    handle.owned_hotkey("l", &["ctrl"])?;
 
     // Wait for the new tab to publish its address field before writing to it.
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
@@ -914,9 +989,11 @@ fn trusted_setup_navigation(
         input.check()?;
         let tree =
             window_scoped_tree(pid, window_id).map_err(|error| anyhow::anyhow!(error.message))?;
-        handle
-            .require_owned_selected_tab(&tree)
-            .map_err(|error| anyhow::anyhow!(error.message))?;
+        if input.hyprland {
+            handle
+                .require_owned_selected_tab(&tree)
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+        }
         if exact_omnibox(&tree.nodes, descriptor)
             .map_err(|error| anyhow::anyhow!(error.message))?
             .is_some()
@@ -953,35 +1030,43 @@ fn trusted_setup_navigation(
             },
         )?;
     } else {
-        handle.require_owned_tab_selected_now()?;
-        use cua_driver_core::clipboard::ClipboardBackend;
-        let clipboard = crate::clipboard::LinuxClipboard::new();
-        let restore = clipboard.read_text().ok().flatten();
-        clipboard
-            .write_text(descriptor.setup_url.to_owned())
-            .map_err(|error| anyhow::anyhow!("could not stage the fixed setup URL: {error}"))?;
-        let paste = with_target_foreground(pid, window_id, || {
-            if wayland {
-                crate::wayland::hotkey_focused(&["ctrl".to_owned(), "a".to_owned()])?;
-                std::thread::sleep(Duration::from_millis(60));
-                crate::wayland::hotkey_focused(&["ctrl".to_owned(), "v".to_owned()])
-            } else {
-                crate::input::send_key_xtest("a", &["ctrl"])?;
-                std::thread::sleep(Duration::from_millis(60));
-                crate::input::send_key_xtest("v", &["ctrl"])
-            }
-        });
-        // The user's clipboard is theirs; put it back whether or not the paste took.
-        std::thread::sleep(Duration::from_millis(120));
-        if let Some(previous) = restore {
-            let _ = clipboard.write_text(previous);
-        }
-        paste?;
+        enter_setup_url(
+            descriptor.setup_url,
+            wayland && crate::wayland::niri::is_session(),
+            &crate::clipboard::LinuxClipboard::new(),
+            |inputs| {
+                with_target_foreground(pid, window_id, session_policy().setup, || {
+                    for (index, input) in inputs.iter().enumerate() {
+                        if index > 0 {
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        handle.input.check()?;
+                        match (input, wayland) {
+                            (AddressInput::Ctrl(key), true) => crate::wayland::hotkey_focused(&[
+                                "ctrl".to_owned(),
+                                (*key).to_owned(),
+                            ])?,
+                            (AddressInput::Ctrl(key), false) => {
+                                crate::input::send_key_xtest(key, &["ctrl"])?
+                            }
+                            (AddressInput::Text(text), _) => {
+                                crate::wayland::type_text_focused(text)?
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )?;
     }
-    handle
-        .owned_tab_tree()
-        .map_err(|error| anyhow::anyhow!(error.message))?;
-    handle.owned_hotkey("enter", &[])?;
+    if input.hyprland {
+        handle
+            .owned_tab_tree()
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        handle.owned_hotkey("enter", &[])?;
+    } else {
+        handle.hotkey("enter", &[])?;
+    }
 
     // Verify the destination, not the input. Chromium exposes no readable text
     // on its omnibox over AT-SPI — no Value interface and no Text content even
@@ -995,10 +1080,26 @@ fn trusted_setup_navigation(
         input.check()?;
         let tree =
             window_scoped_tree(pid, window_id).map_err(|error| anyhow::anyhow!(error.message))?;
-        handle
-            .require_owned_selected_tab(&tree)
-            .map_err(|error| anyhow::anyhow!(error.message))?;
-        if setup_page_proven(&tree.nodes, descriptor, true) {
+        if input.hyprland {
+            handle
+                .require_owned_selected_tab(&tree)
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+        }
+        let arrived = if input.hyprland {
+            setup_page_proven(&tree.nodes, descriptor, true)
+        } else {
+            match document_is_setup_page(&tree.nodes, descriptor) {
+                Some(exact_document) => exact_document,
+                None => tree.nodes.iter().any(|node| {
+                    role_is(node, &["document web", "document frame"])
+                        && descriptor
+                            .page_titles
+                            .iter()
+                            .any(|title| field_equals(node, title))
+                }),
+            }
+        };
+        if arrived {
             handle.trusted_setup_navigation = true;
             return Ok(());
         }
@@ -1061,12 +1162,17 @@ pub(crate) fn perform_exact_action(
     node: &AtspiNode,
     before_dispatch: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let (_, suspected_noop, unacknowledged) =
-        crate::atspi::perform_action_walked_guarded(pid, window_id, node, before_dispatch)?;
-    if suspected_noop || unacknowledged {
-        anyhow::bail!("exact browser accessibility action was not acknowledged");
+    let result = crate::atspi::perform_action_walked_guarded(pid, window_id, node, before_dispatch);
+    if crate::wayland::hyprland::is_session() {
+        let (_, suspected_noop, unacknowledged) = result?;
+        if suspected_noop || unacknowledged {
+            anyhow::bail!("exact browser accessibility action was not acknowledged");
+        }
+        return Ok(());
     }
-    Ok(())
+    // A failed reply after dispatch may still have changed the control.
+    // Callers verify the resulting checkbox or prompt state on the next walk.
+    crate::atspi::action_sent(result)
 }
 
 pub struct SetupUiHandle {
@@ -1203,6 +1309,12 @@ impl SetupUiHandle {
     /// accessibility object is gone. `Ok(false)` means the shortcut was never
     /// sent; an error after delivery must not be followed by another close.
     fn close_owned_tab(&mut self) -> anyhow::Result<bool> {
+        if !self.input.hyprland {
+            self.input.check()?;
+            close_tab(self.pid, self.window_id)?;
+            self.opened_setup_page = false;
+            return Ok(true);
+        }
         let owned = self
             .owned_setup_tab
             .clone()
@@ -1276,7 +1388,9 @@ impl SetupUiHandle {
     }
 
     fn require_owned_setup_page(&self, tree: &AtspiTreeResult) -> Result<(), BrowserRefusal> {
-        self.require_owned_selected_tab(tree)?;
+        if self.input.hyprland {
+            self.require_owned_selected_tab(tree)?;
+        }
         if !setup_page_proven(&tree.nodes, self.descriptor, self.trusted_setup_navigation) {
             return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -1593,14 +1707,17 @@ fn set_remote_debugging(
                     return Ok(handle);
                 }
                 Some(_) if !handle.enable_attempted => {
-                    handle.enable_attempted = true;
                     if let Err(error) = perform_exact_action(pid, window_id, node, || input.check())
                     {
+                        // Hyprland requires an acknowledgement even when the
+                        // toggle may have landed. Rollback must read it back.
+                        handle.enable_attempted = input.hyprland;
                         return Err(handle.abort(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserWrongTargetRefused,
                             format!("the exact checkbox action failed: {error}"),
                         )));
                     }
+                    handle.enable_attempted = true;
                 }
                 Some(_)
                     if descriptor.product == BrowserProduct::MicrosoftEdge
@@ -1615,10 +1732,15 @@ fn set_remote_debugging(
                             "trusted Edge checkbox fallback is not qualified on Hyprland",
                         )));
                     }
-                    let clicked = with_target_foreground(pid, window_id, || {
-                        std::thread::sleep(Duration::from_millis(60));
-                        let tree = crate::atspi::walk_tree(pid, window_id, None);
-                        let checkbox = exact_setup_checkbox(
+                    let clicked = with_target_foreground(
+                        pid,
+                        window_id,
+                        session_policy().setup,
+                        || {
+                            std::thread::sleep(Duration::from_millis(60));
+                            let tree = window_scoped_tree(pid, window_id)
+                                .map_err(|error| anyhow::anyhow!(error.message))?;
+                            let checkbox = exact_setup_checkbox(
                             &tree.nodes,
                             descriptor,
                             trusted_navigation,
@@ -1629,49 +1751,60 @@ fn set_remote_debugging(
                                 "the exact Microsoft Edge remote-debugging checkbox became stale before the trusted click"
                             )
                         })?;
-                        if checkbox.checked == Some(desired_enabled) {
-                            return Ok(false);
-                        }
-                        if checkbox.checked != Some(!desired_enabled) {
-                            anyhow::bail!(
+                            if checkbox.checked == Some(desired_enabled) {
+                                return Ok(false);
+                            }
+                            if checkbox.checked != Some(!desired_enabled) {
+                                anyhow::bail!(
                                 "the exact Microsoft Edge remote-debugging checkbox had an unknown state before the trusted click"
                             );
-                        }
-                        let index = checkbox.element_index.expect("actionable checkbox index");
-                        // The frame this walk recorded for the checkbox, not a
-                        // lookup of its index in another snapshot.
-                        let (x, y, width, height) = tree
-                            .bounds
-                            .iter()
-                            .find(|(bounded, ..)| *bounded == index)
-                            .map(|&(_, x, y, width, height)| (x, y, width, height))
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "the exact Microsoft Edge remote-debugging checkbox had no screen bounds"
-                                )
-                            })?;
-                        if width <= 1 || height <= 1 {
-                            anyhow::bail!(
+                            }
+                            let index = checkbox.element_index.expect("actionable checkbox index");
+                            // The frame this walk recorded for the checkbox, not a
+                            // lookup of its index in another snapshot.
+                            let (x, y, width, height) = tree
+                                .bounds
+                                .iter()
+                                .find(|(bounded, ..)| *bounded == index)
+                                .map(|&(_, x, y, width, height)| (x, y, width, height))
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "the exact Microsoft Edge remote-debugging checkbox had no screen bounds"
+                                    )
+                                })?;
+                            if width <= 1 || height <= 1 {
+                                anyhow::bail!(
                                 "the exact Microsoft Edge remote-debugging checkbox had empty screen bounds"
                             );
-                        }
-                        let center_x = x
-                            .checked_add(i32::try_from(width / 2)?)
-                            .ok_or_else(|| anyhow::anyhow!("checkbox center x overflowed"))?;
-                        let center_y = y
-                            .checked_add(i32::try_from(height / 2)?)
-                            .ok_or_else(|| anyhow::anyhow!("checkbox center y overflowed"))?;
-                        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                            }
+                            let center_x = x
+                                .checked_add(i32::try_from(width / 2)?)
+                                .ok_or_else(|| anyhow::anyhow!("checkbox center x overflowed"))?;
+                            let center_y = y
+                                .checked_add(i32::try_from(height / 2)?)
+                                .ok_or_else(|| anyhow::anyhow!("checkbox center y overflowed"))?;
                             // AT-SPI screen bounds are layout coordinates, as in
                             // browser_consent_ui's click_focused path, not
                             // desktop-frame points, so no frame conversion applies.
-                            let space = crate::wayland::DesktopInputSpace::default();
-                            crate::wayland::click_desktop(&space, center_x, center_y, 1, 1)?;
-                        } else {
-                            crate::input::send_click_xtest_desktop(center_x, center_y, 1, 1)?;
-                        }
-                        Ok(true)
-                    });
+                            // As there, any Wayland session, XWayland included,
+                            // takes the native Wayland routes.
+                            let desktop = match crate::desktop::desktop() {
+                                crate::desktop::Desktop::XWayland(compositor) => {
+                                    crate::desktop::Desktop::Wayland(compositor)
+                                }
+                                desktop => desktop,
+                            };
+                            input.check()?;
+                            crate::routes::LinuxRoutes::new(desktop).click_desktop(
+                                &crate::wayland::DesktopInputSpace::default(),
+                                (center_x, center_y),
+                                1,
+                                1,
+                                &[],
+                            )?;
+                            Ok(true)
+                        },
+                    );
                     match clicked {
                         Ok(injected) => handle.injected_global_input |= injected,
                         Err(error) => {
@@ -2189,7 +2322,9 @@ mod tests {
             checked: None,
             enabled: None,
             selected: None,
+            focused: None,
             description: None,
+            document_uri: None,
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
             element_key: 0,
             identity: None,
@@ -2224,6 +2359,7 @@ mod tests {
         ]);
         AtspiTreeResult {
             tree_markdown: String::new(),
+            observations: Vec::new(),
             nodes_visited: nodes.len(),
             nodes,
             bounds: Vec::new(),
@@ -2234,6 +2370,7 @@ mod tests {
             truncation_reason: None,
             nodes_pending: 0,
             bounds_complete: true,
+            frame_suppressed: None,
             elapsed_ms: 0,
         }
     }
@@ -2341,6 +2478,21 @@ mod tests {
             BrowserRefusalCode::BrowserWrongTargetRefused
         );
         assert_eq!(handle.close_for_success().unwrap(), None);
+    }
+
+    #[test]
+    fn other_desktops_require_the_exact_setup_page_without_hyprland_tab_objects() {
+        let mut handle = inert_setup_handle();
+        handle.input.hyprland = false;
+        handle.opened_setup_page = true;
+        handle.trusted_setup_navigation = true;
+        let mut tree = setup_tree(vec![]);
+        handle.require_owned_setup_page(&tree).unwrap();
+        tree.nodes[0].value = Some("https://example.test/elsewhere".to_owned());
+        assert_eq!(
+            handle.require_owned_setup_page(&tree).unwrap_err().code,
+            BrowserRefusalCode::BrowserWrongTargetRefused
+        );
     }
 
     #[test]
@@ -2576,6 +2728,171 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "trusted navigation must not override a visible contradictory address bar"
+        );
+    }
+
+    /// Counts every clipboard call.
+    #[derive(Default)]
+    struct WatchedClipboard {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl WatchedClipboard {
+        fn called(&self) -> usize {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+        }
+    }
+
+    impl cua_driver_core::clipboard::ClipboardBackend for WatchedClipboard {
+        fn available_formats(&self) -> Result<Vec<String>, String> {
+            self.called();
+            Ok(vec!["image/png".to_owned()])
+        }
+        fn read_text(&self) -> Result<Option<String>, String> {
+            self.called();
+            Ok(None)
+        }
+        fn write_text(&self, _: String) -> Result<(), String> {
+            self.called();
+            Ok(())
+        }
+        fn write_image(&self, _: &str) -> Result<(), String> {
+            self.called();
+            Ok(())
+        }
+        fn write_file_url(&self, _: &str) -> Result<(), String> {
+            self.called();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn niri_types_the_setup_url_without_touching_the_clipboard() {
+        let clipboard = WatchedClipboard::default();
+        let mut sent = Vec::new();
+        enter_setup_url(descriptor().setup_url, true, &clipboard, |inputs| {
+            sent.push(format!("{inputs:?}"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(clipboard.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            sent,
+            vec![format!(
+                "{:?}",
+                [
+                    AddressInput::Ctrl("a"),
+                    AddressInput::Text(descriptor().setup_url)
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn other_sessions_paste_the_setup_url() {
+        let clipboard = WatchedClipboard::default();
+        let mut sent = Vec::new();
+        enter_setup_url(descriptor().setup_url, false, &clipboard, |inputs| {
+            sent.push(format!("{inputs:?}"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            sent,
+            vec![format!(
+                "{:?}",
+                [AddressInput::Ctrl("a"), AddressInput::Ctrl("v")]
+            )]
+        );
+        assert!(clipboard.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    /// The setup page as Chromium 156 exposed it under a German UI: the
+    /// omnibox name is localized, while the internal page, its heading and
+    /// its checkbox stay English and the document reports its URI.
+    fn localized_setup_page(document_uri: &str, omnibox_value: Option<&str>) -> Vec<AtspiNode> {
+        let mut document = node("document web", descriptor().page_titles[0], None, &[]);
+        document.document_uri = Some(document_uri.to_owned());
+        let mut checkbox = node("check box", descriptor().checkbox_label, None, &["check"]);
+        checkbox.checked = Some(false);
+        vec![
+            node(
+                "entry",
+                "Adress- und Suchleiste",
+                omnibox_value,
+                &["activate"],
+            ),
+            document,
+            node("heading", descriptor().page_heading, None, &[]),
+            checkbox,
+        ]
+    }
+
+    #[test]
+    fn document_uri_proves_the_setup_page_behind_a_localized_omnibox() {
+        let nodes = localized_setup_page(descriptor().setup_url, None);
+        assert!(
+            exact_setup_checkbox(&nodes, descriptor(), false)
+                .unwrap()
+                .is_some(),
+            "the rendered document URI is exact evidence in any UI language"
+        );
+    }
+
+    #[test]
+    fn document_uri_of_another_page_overrides_trusted_navigation() {
+        let nodes = localized_setup_page("https://example.test/inspect", None);
+        assert!(
+            exact_setup_checkbox(&nodes, descriptor(), true)
+                .unwrap()
+                .is_none(),
+            "a committed navigation cannot outweigh the page the browser reports"
+        );
+        let mut two_documents = localized_setup_page(descriptor().setup_url, None);
+        let mut other = node("document web", "other", None, &[]);
+        other.document_uri = Some("https://example.test/".to_owned());
+        two_documents.push(other);
+        assert!(
+            exact_setup_checkbox(&two_documents, descriptor(), true)
+                .unwrap()
+                .is_none(),
+            "two rendered documents do not name one setup page"
+        );
+    }
+
+    #[test]
+    fn brave_setup_page_is_proven_by_the_chrome_scheme_document_uri() {
+        // Brave 1.99 on Linux reports brave://inspect as a chrome:// document.
+        let brave = existing_profile_setup_descriptor(BrowserProduct::Brave).unwrap();
+        let nodes = localized_setup_page("chrome://inspect/#remote-debugging", None);
+        assert!(exact_setup_checkbox(&nodes, brave, false)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn contradictory_localized_omnibox_refuses_an_exact_document_uri() {
+        let nodes =
+            localized_setup_page(descriptor().setup_url, Some("https://example.test/spoof"));
+        assert!(exact_setup_checkbox(&nodes, descriptor(), true)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn localized_omnibox_is_found_by_structure() {
+        let nodes = localized_setup_page(descriptor().setup_url, None);
+        assert_eq!(
+            exact_omnibox(&nodes, descriptor())
+                .unwrap()
+                .map(|node| node.role.as_str()),
+            Some("entry")
+        );
+        let mut web_field = node("entry", "Adress- und Suchleiste", None, &["activate"]);
+        web_field.in_web_content = true;
+        assert!(
+            exact_omnibox(&[web_field], descriptor()).unwrap().is_none(),
+            "a page's own text field is never the omnibox"
         );
     }
 

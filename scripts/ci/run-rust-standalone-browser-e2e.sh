@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run the cross-platform external Chromium browser matrix in the caller's desktop session.
 set -euo pipefail
+# macOS shells default to 256 open files, too few for the cua-spaces test binaries (see scripts/ci/tests/test_nofile_limit.py).
+[ "$(ulimit -Sn)" = unlimited ] || [ "$(ulimit -Sn)" -ge 10240 ] || ulimit -Sn 10240 2>/dev/null || ulimit -Sn "$(ulimit -Hn)" 2>/dev/null || true # nofile-limit
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -108,6 +110,7 @@ else
   tests=(
     standalone_browser_background_type
     standalone_browser_type_replace
+    standalone_browser_type_trailing_newline
     standalone_browser_owned_permission_prompt
     standalone_browser_dialogs
   )
@@ -115,6 +118,7 @@ else
     tests+=(
       standalone_browser_dialog_background_refusal
       standalone_browser_capture_bound_pixel_click_background_refusal
+      standalone_browser_capture_bound_pixel_click_background_control
     )
   fi
   tests+=(
@@ -136,12 +140,24 @@ else
     standalone_browser_stale_ref
     standalone_browser_trust_gated_dom_click
     standalone_browser_trusted_click
+    standalone_browser_trusted_click_covered_ref
     standalone_browser_upload
     standalone_browser_window_collision
   )
   if [[ "${HOST_OS}" == Darwin ]]; then
-    # macOS-only native-chrome keyboard regressions.
-    tests+=(standalone_browser_native_omnibox_select_all)
+    # macOS-only native-chrome keyboard regressions, the background
+    # web-press no-op report (#4243), the first-read page content rows
+    # (#4126), background pixel clicks that land at their point on web
+    # content (#5484), and background pixel clicks on web popup items
+    # (#7696).
+    tests+=(
+      standalone_browser_native_omnibox_select_all
+      standalone_browser_background_web_click_noop
+      standalone_browser_generic_type_text_completion
+      standalone_browser_web_type_text_verification
+      standalone_browser_background_canvas_pixel_click
+      standalone_browser_background_web_popup_pixel_click
+    )
   fi
 fi
 # shellcheck source=lib/e2e-retry-once.sh

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Background input injection for Linux via X11 XSendEvent.
 //!
 //! XSendEvent sends synthetic events directly to a window without changing
@@ -11,11 +14,13 @@
 //! them, because XTest delivers to the *focused* window and would break the
 //! no-focus-steal contract.
 
+pub mod action;
 /// Shared `delivery_mode` contract (background|foreground) — mirrors macOS
 /// `tools::DeliveryMode` and Windows `input::delivery`.
 pub mod delivery;
 pub mod focus_guard;
 pub mod foreground;
+mod hover;
 /// Low-latency ordered input batches for one target (embedders).
 pub mod interactive;
 mod mpx_keyboard;
@@ -25,16 +30,21 @@ mod mpx_owner;
 pub mod targeted;
 
 pub use focus_guard::{FocusGuardReport, FocusSnapshot, SameAppWindow};
-pub use foreground::{with_x11_foreground_opts, FocusAfter, ForegroundOptions, ForegroundReport};
+pub use foreground::{FocusAfter, ForegroundOptions, ForegroundReport};
+pub use hover::{
+    clamp_dwell as clamp_hover_dwell, send_real_pointer_hover, send_virtual_pointer_hover,
+    HoverObservation, HoverPopup, VirtualPointerHover, MPX_HOVER_PATH, REAL_HOVER_PATH,
+};
 pub use mpx_keyboard::{
     real_keyboard_input_available, send_popup_keyboard_key, send_popup_keyboard_text,
-    send_virtual_keyboard_key, send_virtual_keyboard_text, KeyboardDeliveryReport, MPX_UINPUT_PATH,
+    send_popup_keyboard_text_paced, send_virtual_keyboard_key, send_virtual_keyboard_text,
+    send_virtual_keyboard_text_paced, KeyboardDeliveryReport, MPX_UINPUT_PATH,
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -49,9 +59,59 @@ use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
 const CLICK_DELAY_MS: u64 = 35;
-const DOUBLE_CLICK_DELAY_MS: u64 = 50;
+pub(crate) const DOUBLE_CLICK_DELAY_MS: u64 = 50;
 const KEY_DELAY_MS: u64 = 10;
+
+/// How `type_text` paces key delivery on X11 (see
+/// [`cua_driver_core::type_pacing`] for the shared contract). The default,
+/// `delay_ms` 0, sends keys back to back with a server round trip every
+/// [`cua_driver_core::type_pacing::BATCH_UNITS`] keys. A positive `delay_ms`
+/// holds each key [`KEY_DELAY_MS`] and then waits `delay_ms`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TypePacing {
+    pub delay_ms: u64,
+}
+
+impl TypePacing {
+    pub fn from_args(args: &serde_json::Value) -> Self {
+        Self {
+            delay_ms: cua_driver_core::type_pacing::delay_from_args(args),
+        }
+    }
+
+    pub fn is_batched(self) -> bool {
+        cua_driver_core::type_pacing::is_batched(self.delay_ms)
+    }
+
+    /// How long a key stays down before its release.
+    pub(crate) fn hold(self) -> Duration {
+        if self.is_batched() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(KEY_DELAY_MS)
+        }
+    }
+
+    /// The pause after a key's release.
+    pub(crate) fn gap(self) -> Duration {
+        Duration::from_millis(self.delay_ms)
+    }
+
+    /// Whether the key just sent (the `sent`-th) ends a batch and needs a
+    /// server round trip before the next one. Never in paced mode, where each
+    /// key already has its own pause.
+    pub(crate) fn batch_boundary(self, sent: usize) -> bool {
+        self.is_batched() && sent.is_multiple_of(cua_driver_core::type_pacing::BATCH_UNITS)
+    }
+}
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long borrowed keycodes stay bound after the last key on them. X11
+/// has no signal that a client has translated a key event: Xlib and Qt look
+/// keys up in their own copy of the keymap, and a server round trip or a
+/// `_NET_WM_PING` answer does not prove the lookup happened. A client that
+/// looks a key up later than this after it was sent reads `NoSymbol`
+/// (pinned by `spare_keycode_restore_tests`).
+const SPARE_KEYCODE_IDLE: Duration = Duration::from_millis(150);
 static PING_SERIAL: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Debug)]
@@ -135,18 +195,20 @@ fn point_on_path(path: &[(i32, i32)], cum: &[f64], total: f64, t: f64) -> (i32, 
 }
 
 /// One session's XI2 master pair (XIAddMaster always creates a pointer AND a
-/// keyboard) plus the uinput slaves attached to it. The keyboard slave is
-/// created lazily by `mpx_keyboard::ensure_master_keyboard`, so a pointer-only
-/// click never pays for a second device hotplug.
+/// keyboard) plus its uinput pointer slave. The keyboard slave is plugged in
+/// lazily and owned by `mpx_keyboard`, so a pointer-only click never pays
+/// for a second device hotplug.
 #[derive(Clone, Copy, Debug)]
 struct MasterPointerIds {
     pointer_id: i32,
     keyboard_id: i32,
     _slave_pointer_id: i32,
-    slave_keyboard_id: Option<i32>,
 }
 
 static MPX_POINTERS: OnceLock<Mutex<HashMap<String, MasterPointerIds>>> = OnceLock::new();
+/// Each session's master pointer name, so a removal can check that the
+/// session's device id still names its own pair.
+static MPX_POINTER_NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>>>> =
     OnceLock::new();
 static XLIB_THREADS_READY: OnceLock<Result<(), String>> = OnceLock::new();
@@ -156,17 +218,22 @@ static MPX_OP_LOCK: Mutex<()> = Mutex::new(());
 static MPX_LAST_USE: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
 static MPX_IDLE_REAPER: std::sync::Once = std::sync::Once::new();
 static MPX_CLICK_POPUPS: OnceLock<Mutex<HashMap<String, ClickPopups>>> = OnceLock::new();
-/// A session's retained master pair is removed after this much inactivity;
-/// `end_session` and the startup reaper cover the explicit and crash cases.
-/// `XIRemoveMaster` churns the XInput hierarchy, and mutter 42.x segfaults when
-/// it processes that churn (the same reason per-call teardown crashes LibreOffice
-/// VCL), so the pair must outlive the inter-action idle of a live session; a
-/// long terminal-only stretch leaves the pointer unused far past a few minutes.
-/// The window is only a leak backstop for a client that dies without
-/// `end_session`; the startup reaper reclaims anything it misses.
+/// A session's master pair is released after this much inactivity;
+/// `end_session` and the startup recovery cover the explicit and crash cases.
+/// Releasing unplugs the session's uinput slaves, and re-plugging them on the
+/// next action costs a hotplug (per-call churn crashes LibreOffice VCL), so
+/// the pair must outlive the inter-action idle of a live session; a long
+/// terminal-only stretch leaves the pointer unused far past a few minutes.
+/// Pairs are pooled unless [`REMOVE_MASTERS_ENV`] is `1`; see [`release_master_pair`].
 const MPX_IDLE_TTL: Duration = Duration::from_secs(1800);
 const MPX_IDLE_REAPER_PERIOD: Duration = Duration::from_secs(60);
 const MPX_POPUP_QUIET: Duration = Duration::from_millis(250);
+const REMOVE_MASTERS_ENV: &str = "CUA_DRIVER_RS_REMOVE_MPX_MASTERS";
+static MASTER_MODE: OnceLock<MasterMode> = OnceLock::new();
+thread_local! {
+    /// The display whose connection holds the server grab on this thread.
+    static GRABBED_DISPLAY: Cell<*mut x11::xlib::Display> = const { Cell::new(ptr::null_mut()) };
+}
 static MPX_NAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 // evdev 0.12.2 asserts `name.len() + 1 < UINPUT_MAX_NAME_SIZE` while building
 // a device. Linux defines UINPUT_MAX_NAME_SIZE as 80, leaving 78 usable bytes.
@@ -185,6 +252,10 @@ struct UinputUnavailable {
 
 fn mpx_pointers() -> &'static Mutex<HashMap<String, MasterPointerIds>> {
     MPX_POINTERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mpx_pointer_names() -> &'static Mutex<HashMap<String, String>> {
+    MPX_POINTER_NAMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn mpx_last_use() -> &'static Mutex<HashMap<String, std::time::Instant>> {
@@ -272,7 +343,7 @@ fn mpx_op_guard(cursor_id: &str) -> std::sync::MutexGuard<'static, ()> {
                     stale_cursor_ids(&last_use, std::time::Instant::now(), MPX_IDLE_TTL)
                 };
                 for cursor_id in stale {
-                    tracing::info!(cursor_id, "removing idle MPX master pair");
+                    tracing::info!(cursor_id, "releasing idle MPX master pair");
                     forget_master_pointer_locked(&cursor_id);
                 }
             })
@@ -373,10 +444,6 @@ pub fn is_uinput_unavailable(error: &anyhow::Error) -> bool {
 
 fn master_pointer_device_name(master_name: &str) -> String {
     format!("{master_name} pointer")
-}
-
-fn master_keyboard_device_name(master_name: &str) -> String {
-    format!("{master_name} keyboard")
 }
 
 fn open_display() -> Result<*mut x11::xlib::Display> {
@@ -555,74 +622,6 @@ fn real_pointer_capabilities_available(
     server_supported && !xvfb && uinput_accessible && !unsafe_hotplug_session
 }
 
-fn nonempty(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !value.trim().is_empty())
-}
-
-fn desktop_value_is_kde(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        value
-            .split([':', ';', ','])
-            .map(str::trim)
-            .any(|token| token.eq_ignore_ascii_case("kde") || token.eq_ignore_ascii_case("plasma"))
-    })
-}
-
-/// KDE Plasma 6 / Qt 6.11 applications on X11 can crash session-wide when an
-/// ephemeral uinput pointer is hotplugged into Xorg. Foreground input does not
-/// need that device: the click, drag, scroll, and keyboard tools already use
-/// XTEST after activating the target window. Disable only the MPX/uinput
-/// capability here so callers retain their existing foreground escalation and
-/// XSendEvent fallback behavior.
-fn kde_x11_uinput_hotplug_is_unsafe(
-    session_type: Option<&str>,
-    current_desktop: Option<&str>,
-    session_desktop: Option<&str>,
-    desktop_session: Option<&str>,
-    kde_full_session: Option<&str>,
-    display: Option<&str>,
-    wayland_display: Option<&str>,
-) -> bool {
-    let explicit_x11 = session_type.is_some_and(|value| value.eq_ignore_ascii_case("x11"));
-    let explicit_wayland = session_type.is_some_and(|value| value.eq_ignore_ascii_case("wayland"));
-    if explicit_wayland || (!explicit_x11 && nonempty(wayland_display)) {
-        return false;
-    }
-
-    let x11 = explicit_x11 || nonempty(display);
-    let kde = desktop_value_is_kde(current_desktop)
-        || desktop_value_is_kde(session_desktop)
-        || desktop_value_is_kde(desktop_session)
-        || kde_full_session.is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        });
-
-    x11 && kde
-}
-
-fn kde_x11_uinput_hotplug_is_unsafe_from_env() -> bool {
-    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
-    let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    let session_desktop = std::env::var("XDG_SESSION_DESKTOP").ok();
-    let desktop_session = std::env::var("DESKTOP_SESSION").ok();
-    let kde_full_session = std::env::var("KDE_FULL_SESSION").ok();
-    let display = std::env::var("DISPLAY").ok();
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
-
-    kde_x11_uinput_hotplug_is_unsafe(
-        session_type.as_deref(),
-        current_desktop.as_deref(),
-        session_desktop.as_deref(),
-        desktop_session.as_deref(),
-        kde_full_session.as_deref(),
-        display.as_deref(),
-        wayland_display.as_deref(),
-    )
-}
-
 pub(crate) fn uinput_accessible() -> bool {
     fs::OpenOptions::new()
         .read(true)
@@ -632,10 +631,13 @@ pub(crate) fn uinput_accessible() -> bool {
 }
 
 pub fn real_pointer_input_available() -> bool {
-    // Do not even probe /dev/uinput on an affected KDE/X11 session. Creating
-    // the device is itself the dangerous operation; a later fallback is too
-    // late once Xorg has announced the hotplug to Qt clients.
-    if kde_x11_uinput_hotplug_is_unsafe_from_env() {
+    // KDE Plasma 6 / Qt 6.11 applications on X11 can crash session-wide when
+    // an ephemeral uinput pointer is hotplugged into Xorg. Foreground input
+    // does not need that device: XTEST after activation still works. Do not
+    // even probe /dev/uinput there. Creating the device is itself the
+    // dangerous operation; a later fallback is too late once Xorg has
+    // announced the hotplug to Qt clients.
+    if crate::desktop::kde_x11() {
         return false;
     }
 
@@ -661,7 +663,7 @@ pub fn real_pointer_input_available() -> bool {
 }
 
 fn ensure_master_pointer(cursor_id: &str) -> Result<MasterPointerIds> {
-    ensure_master_pointer_for_session(cursor_id, kde_x11_uinput_hotplug_is_unsafe_from_env())
+    ensure_master_pointer_for_session(cursor_id, crate::desktop::kde_x11())
 }
 
 fn ensure_master_pointer_for_session(
@@ -679,97 +681,65 @@ fn ensure_master_pointer_for_session(
     }
 
     let display = open_display()?;
+    let result = take_master_pair(display, cursor_id);
+    unsafe { x11::xlib::XCloseDisplay(display) };
+    result
+}
+
+/// Plug in the session's uinput pointer, take a master pair (from the pool unless
+/// [`REMOVE_MASTERS_ENV`] is `1`, else a fresh one), and attach the pointer to it.
+fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result<MasterPointerIds> {
     let mut major = 2;
     let mut minor = 3;
     let rc = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
     if rc != 0 {
-        unsafe { x11::xlib::XCloseDisplay(display) };
         bail!("XIQueryVersion failed with status {rc}");
     }
 
     let base = master_pointer_name(cursor_id);
     let device_name = slave_pointer_name(&base);
-    // Acquire the non-X resource before mutating the XInput hierarchy. The
-    // inexpensive availability probe above handles the normal permission
-    // denial; this ordering also prevents a race or late open failure from
-    // leaking a newly created master pair.
-    let uinput_device = match create_uinput_pointer(&device_name) {
-        Ok(device) => device,
-        Err(error) => {
-            unsafe { x11::xlib::XCloseDisplay(display) };
-            return Err(error);
-        }
-    };
-    let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
-    let name = CString::new(base.clone())?;
-    unsafe {
-        let add = change.add();
-        (*add)._type = x11::xinput2::XIAddMaster;
-        (*add).name = name.as_ptr() as *mut _;
-        // Core events stay on so core-only apps (xterm, Tk, …) receive the
-        // drags too. Note this is not what makes the WM focus the dragged
-        // window — XI2-aware WMs grab buttons for XIAllMasterDevices — see
-        // the active-window save/restore in send_parallel_virtual_pointer_drags.
-        (*add).send_core = 1;
-        (*add).enable = 1;
-    }
-    let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
-    unsafe {
-        x11::xlib::XSync(display, 0);
-    }
-    if rc != 0 {
-        unsafe { x11::xlib::XCloseDisplay(display) };
-        bail!("XIChangeHierarchy(XIAddMaster) failed with status {rc}");
-    }
-
-    let devices = xi2_query_devices(display)?;
-    let mut pointer_id = None;
-    let mut keyboard_id = None;
-    let pointer_name = master_pointer_device_name(&base);
-    let keyboard_name = master_keyboard_device_name(&base);
-    for (device_id, use_, device_name) in devices {
-        if use_ == x11::xinput2::XIMasterPointer && device_name == pointer_name {
-            pointer_id = Some(device_id);
-        } else if use_ == x11::xinput2::XIMasterKeyboard && device_name == keyboard_name {
-            keyboard_id = Some(device_id);
-        }
-    }
-
-    let pointer_id = pointer_id
-        .ok_or_else(|| anyhow!("failed to locate created master pointer for '{cursor_id}'"))?;
-    let keyboard_id = keyboard_id
-        .ok_or_else(|| anyhow!("failed to locate created master keyboard for '{cursor_id}'"))?;
-
-    let slave_pointer_id = match wait_for_slave_id(
+    // The uinput slave must show up as an X device before any master pair is
+    // taken or added. A server without uinput hotplug (no udev/libinput) then
+    // fails here with its hierarchy untouched, and never gains a pair that
+    // could only be removed again.
+    let uinput_device = create_uinput_pointer(&device_name)?;
+    let slave_pointer_id = wait_for_slave_id(
         display,
         &device_name,
         x11::xinput2::XISlavePointer,
         Duration::from_secs(5),
-    ) {
-        Ok(id) => id,
-        Err(error) => {
-            // Never leave the fresh master pair behind when the slave never
-            // hotplugs (no udev/libinput on this server): a stray master with
-            // nothing attached is exactly the leak the startup reaper exists for.
-            let _ = remove_master_pointer(display, pointer_id);
-            unsafe { x11::xlib::XCloseDisplay(display) };
-            return Err(error);
-        }
+    )?;
+    let mode = MasterMode::current();
+    let pair = if mode.takes_from_pool() {
+        claim_master_pair(display, &base)?
+    } else {
+        add_master_pair(display, &base)?
     };
-    attach_slave_to_master(display, slave_pointer_id, pointer_id)?;
+    if let Err(error) = attach_slave_to_master(display, slave_pointer_id, pair.pointer_id) {
+        mode.retire(display, pair.pointer_id, &pair.pointer_name);
+        return Err(error);
+    }
     set_flat_pointer_accel(display, slave_pointer_id);
-    unsafe { x11::xlib::XCloseDisplay(display) };
+    tracing::debug!(
+        cursor_id,
+        pointer_id = pair.pointer_id,
+        added = pair.added,
+        "took MPX master pair"
+    );
 
     let ids = MasterPointerIds {
-        pointer_id,
-        keyboard_id,
+        pointer_id: pair.pointer_id,
+        keyboard_id: pair.keyboard_id,
         _slave_pointer_id: slave_pointer_id,
-        slave_keyboard_id: None,
     };
     mpx_pointers()
         .lock()
         .unwrap()
         .insert(cursor_id.to_owned(), ids);
+    mpx_pointer_names()
+        .lock()
+        .unwrap()
+        .insert(cursor_id.to_owned(), pair.pointer_name);
     uinput_pointers()
         .lock()
         .unwrap()
@@ -785,6 +755,9 @@ pub fn forget_master_pointer(cursor_id: &str) {
 }
 
 fn forget_master_pointer_locked(cursor_id: &str) {
+    if !cursor_id.ends_with(":hover") {
+        hover::release_hover_master_locked(cursor_id);
+    }
     let mut tracked = mpx_click_popups().lock().unwrap();
     let mut last_use = mpx_last_use().lock().unwrap();
     match tracked.get_mut(cursor_id) {
@@ -802,7 +775,7 @@ fn forget_master_pointer_locked(cursor_id: &str) {
         _ => {
             tracked.remove(cursor_id);
             last_use.remove(cursor_id);
-            remove_master_pair(cursor_id);
+            release_master_pair(cursor_id);
         }
     }
 }
@@ -845,19 +818,30 @@ fn spawn_popup_waiter(cursor_id: String, remove_by: Instant) -> Result<()> {
                 }
                 if popup_wait_over(popups_mapped(&popups.windows), &mut quiet, remove_by) {
                     tracked.remove(&cursor_id);
-                    return remove_master_pair(&cursor_id);
+                    return release_master_pair(&cursor_id);
                 }
             }
         })?;
     Ok(())
 }
 
-fn remove_master_pair(cursor_id: &str) {
-    // Drop the uinput slaves first: closing the fds unplugs them, so the master
-    // removal below never has to hand a live slave back to the user's core
-    // devices (XIAttachToMaster only re-homes slaves that still exist).
+/// Release the session's master pair. The uinput slaves are unplugged (closing
+/// their fds removes them from the server), then the pair is pooled, its cursor
+/// parked and its holder mark cleared, or removed under [`REMOVE_MASTERS_ENV`].
+///
+/// Unless [`REMOVE_MASTERS_ENV`] is `1`, never `XIRemoveMaster`: every Qt 6.5+ client on the
+/// display segfaults when any master device is removed (QTBUG-146876,
+/// trycua/cua#7325), and mutter 42.x crashes on the hierarchy churn. Pairs
+/// live until the X server exits, as many as sessions that ever held one at
+/// the same time, the pattern long-lived MPX tools use.
+fn release_master_pair(cursor_id: &str) {
     uinput_pointers().lock().unwrap().remove(cursor_id);
-    mpx_keyboard::forget_uinput_keyboard(cursor_id);
+    mpx_keyboard::unplug_keyboard(cursor_id);
+    let pointer_name = mpx_pointer_names()
+        .lock()
+        .unwrap()
+        .remove(cursor_id)
+        .unwrap_or_default();
     let Some(ids) = mpx_pointers().lock().unwrap().remove(cursor_id) else {
         return;
     };
@@ -865,95 +849,463 @@ fn remove_master_pair(cursor_id: &str) {
     let Ok(display) = open_display() else {
         return;
     };
-    let _ = remove_master_pointer(display, ids.pointer_id);
+    MasterMode::current().retire(display, ids.pointer_id, &pointer_name);
+    tracing::debug!(
+        cursor_id,
+        pointer_id = ids.pointer_id,
+        "released MPX master pair"
+    );
     unsafe { x11::xlib::XCloseDisplay(display) };
 }
 
-fn remove_master_pointer(display: *mut x11::xlib::Display, pointer_id: i32) -> Result<()> {
-    let devices = xi2_query_devices(display)?;
+/// Device property on a pooled master pointer naming the process that holds
+/// the pair ([`mpx_owner::Owner::holder_token`]); empty when the pair is free.
+const MPX_HOLDER_PROPERTY: &std::ffi::CStr = c"_CUA_MPX_HOLDER";
+/// Holder mark of a process whose identity procfs cannot prove. Nobody can
+/// tell whether it is gone, so only that process frees the pair again.
+const UNVERIFIABLE_HOLDER: &[u8] = b"?";
 
-    let mut virtual_core_pointer = None;
-    let mut virtual_core_keyboard = None;
-    for (device_id, use_, device_name) in devices {
-        if device_name == "Virtual core pointer" && use_ == x11::xinput2::XIMasterPointer {
-            virtual_core_pointer = Some(device_id);
-        } else if device_name == "Virtual core keyboard" && use_ == x11::xinput2::XIMasterKeyboard {
-            virtual_core_keyboard = Some(device_id);
-        }
-    }
-
-    let (Some(return_pointer), Some(return_keyboard)) =
-        (virtual_core_pointer, virtual_core_keyboard)
-    else {
-        bail!("cannot remove MPX master without its virtual core return devices");
-    };
-
-    let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
-    unsafe {
-        let remove = change.remove();
-        (*remove)._type = x11::xinput2::XIRemoveMaster;
-        (*remove).deviceid = pointer_id;
-        (*remove).return_mode = x11::xinput2::XIAttachToMaster;
-        (*remove).return_pointer = return_pointer;
-        (*remove).return_keyboard = return_keyboard;
-        let rc = x11::xinput2::XIChangeHierarchy(display, &mut change, 1);
-        x11::xlib::XSync(display, 0);
-        if rc != 0 {
-            bail!("XIChangeHierarchy(XIRemoveMaster) failed with status {rc}");
-        }
-    }
-    Ok(())
+/// Who holds a pooled master pair, read from its holder mark (or, with no
+/// mark, from the creator encoded in the master's name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PairHolder {
+    Free,
+    Owner(mpx_owner::Owner),
+    /// Not a Cua pair, or a holder nobody can verify: never touched.
+    Unknown,
 }
 
-/// Recover only versioned masters whose local owner is provably gone. A PID
-/// alone cannot identify an owner on a shared/remote X server or across restarts.
-pub(crate) fn reap_orphaned_master_pointers() {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+fn pair_holder(mark: Option<&[u8]>, pointer_name: &str) -> PairHolder {
+    let owner = match mark {
+        Some([]) => return PairHolder::Free,
+        Some(token) => mpx_owner::Owner::from_holder_token(token),
+        // A pair just added (or added by a driver from before the pool) has no
+        // mark yet; its creator, encoded atomically in the name, holds it.
+        None => mpx_owner::Owner::from_pointer_name(pointer_name),
+    };
+    owner.map_or(PairHolder::Unknown, PairHolder::Owner)
+}
+
+/// A pair can be taken when it is free or its holder is provably gone.
+fn pair_claimable(holder: &PairHolder, gone: impl Fn(&mpx_owner::Owner) -> bool) -> bool {
+    match holder {
+        PairHolder::Free => true,
+        PairHolder::Owner(owner) => gone(owner),
+        PairHolder::Unknown => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClaimedPair {
+    pointer_id: i32,
+    keyboard_id: i32,
+    pointer_name: String,
+    added: bool,
+}
+
+/// Master pointers with their paired master keyboard (`attachment`).
+fn xi2_master_pointers(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, String)>> {
+    let mut count = 0;
+    let ptr = unsafe {
+        x11::xinput2::XIQueryDevice(display, x11::xinput2::XIAllMasterDevices, &mut count)
+    };
+    if ptr.is_null() {
+        bail!("XIQueryDevice returned null");
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let info = unsafe { *ptr.add(i as usize) };
+        if info._use != x11::xinput2::XIMasterPointer || info.name.is_null() {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(info.name) }
+            .to_string_lossy()
+            .into_owned();
+        out.push((info.deviceid, info.attachment, name));
+    }
+    unsafe { x11::xinput2::XIFreeDeviceInfo(ptr) };
+    Ok(out)
+}
+
+fn holder_atom(display: *mut x11::xlib::Display) -> x11::xlib::Atom {
+    unsafe { x11::xlib::XInternAtom(display, MPX_HOLDER_PROPERTY.as_ptr(), x11::xlib::False) }
+}
+
+/// The holder mark on `pointer_id`, or `None` when it has none.
+fn read_holder_mark(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+    atom: x11::xlib::Atom,
+) -> Option<Vec<u8>> {
+    let mut type_ret: x11::xlib::Atom = 0;
+    let mut format_ret: std::os::raw::c_int = 0;
+    let mut num_items: std::os::raw::c_ulong = 0;
+    let mut bytes_after: std::os::raw::c_ulong = 0;
+    let mut data: *mut std::os::raw::c_uchar = ptr::null_mut();
+    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    let rc = unsafe {
+        x11::xinput2::XIGetProperty(
+            display,
+            pointer_id,
+            atom,
+            0,
+            64,
+            x11::xlib::False,
+            x11::xlib::XA_STRING,
+            &mut type_ret,
+            &mut format_ret,
+            &mut num_items,
+            &mut bytes_after,
+            &mut data,
+        )
+    };
+    unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
+    let mark =
+        (rc == x11::xlib::Success as i32 && type_ret == x11::xlib::XA_STRING && format_ret == 8)
+            .then(|| {
+                if data.is_null() || num_items == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { std::slice::from_raw_parts(data, num_items as usize) }.to_vec()
+                }
+            });
+    if !data.is_null() {
+        unsafe { x11::xlib::XFree(data as *mut _) };
+    }
+    mark
+}
+
+fn write_holder_mark(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+    atom: x11::xlib::Atom,
+    mark: &[u8],
+) {
+    // Xlib copies the bytes; an empty mark still needs a valid pointer.
+    let mut bytes = mark.to_vec();
+    bytes.push(0);
+    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    unsafe {
+        x11::xinput2::XIChangeProperty(
+            display,
+            pointer_id,
+            atom,
+            x11::xlib::XA_STRING,
+            8,
+            x11::xlib::PropModeReplace,
+            bytes.as_mut_ptr(),
+            mark.len() as std::os::raw::c_int,
+        );
+        x11::xlib::XSync(display, 0);
+        x11::xlib::XSetErrorHandler(previous_handler);
+    }
+}
+
+/// This process's holder mark.
+fn own_holder_mark(owner: Option<&mpx_owner::Owner>) -> Vec<u8> {
+    owner.map_or_else(
+        || UNVERIFIABLE_HOLDER.to_vec(),
+        |owner| owner.holder_token().into_bytes(),
+    )
+}
+
+/// Run `f` under `XGrabServer`, so no other client (another driver process
+/// included) changes the hierarchy or a holder mark between our read and
+/// write. A panic under the grab would freeze the whole desktop until this
+/// process dies, so it is caught and the grab always released. A nested call
+/// on the display that already holds the grab runs `f` under that grab, since
+/// an inner `XUngrabServer` would release the outer one.
+fn with_server_grabbed<T>(
+    display: *mut x11::xlib::Display,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if GRABBED_DISPLAY.get() == display {
+        return f();
+    }
+    unsafe { x11::xlib::XGrabServer(display) };
+    let outer = GRABBED_DISPLAY.replace(display);
+    let result = catch_unwind(AssertUnwindSafe(f));
+    GRABBED_DISPLAY.set(outer);
+    unsafe {
+        x11::xlib::XUngrabServer(display);
+        x11::xlib::XSync(display, 0);
+    }
+    match result {
+        Ok(result) => result,
+        Err(payload) => Err(anyhow!(
+            "MPX pool operation panicked (server grab released): {}",
+            panic_payload_message(payload.as_ref())
+        )),
+    }
+}
+
+/// Take a free master pair (or one whose holder is provably gone) and mark it
+/// as ours; add a new pair named `base` only when none can be taken.
+fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+    let current = mpx_owner::Owner::current().ok();
+    let mark = own_holder_mark(current.as_ref());
+    let atom = holder_atom(display);
+    if atom == 0 {
+        bail!("could not intern {MPX_HOLDER_PROPERTY:?}");
+    }
+    with_server_grabbed(display, || {
+        for (pointer_id, keyboard_id, name) in xi2_master_pointers(display)? {
+            if !name.starts_with("CUA ") {
+                continue;
+            }
+            let holder = pair_holder(
+                read_holder_mark(display, pointer_id, atom).as_deref(),
+                &name,
+            );
+            let gone = |owner: &mpx_owner::Owner| {
+                current
+                    .as_ref()
+                    .is_some_and(|current| owner.stale_in(current))
+            };
+            if pair_claimable(&holder, gone) {
+                write_holder_mark(display, pointer_id, atom, &mark);
+                return Ok(ClaimedPair {
+                    pointer_id,
+                    keyboard_id,
+                    pointer_name: name,
+                    added: false,
+                });
+            }
+        }
+
+        let pair = add_master_pair(display, base)?;
+        write_holder_mark(display, pair.pointer_id, atom, &mark);
+        Ok(pair)
+    })
+}
+
+fn add_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+    let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
+    let name = CString::new(base)?;
+    unsafe {
+        let add = change.add();
+        (*add)._type = x11::xinput2::XIAddMaster;
+        (*add).name = name.as_ptr() as *mut _;
+        // Core events stay on so core-only apps (xterm, Tk, …) receive the
+        // drags too. Note this is not what makes the WM focus the dragged
+        // window — XI2-aware WMs grab buttons for XIAllMasterDevices — see
+        // the active-window save/restore in send_parallel_virtual_pointer_drags.
+        (*add).send_core = 1;
+        (*add).enable = 1;
+    }
+    let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
+    unsafe { x11::xlib::XSync(display, 0) };
+    if rc != 0 {
+        bail!("XIChangeHierarchy(XIAddMaster) failed with status {rc}");
+    }
+    let pointer_name = master_pointer_device_name(base);
+    let (pointer_id, keyboard_id, _) = xi2_master_pointers(display)?
+        .into_iter()
+        .find(|(_, _, name)| *name == pointer_name)
+        .ok_or_else(|| anyhow!("failed to locate created master pointer '{pointer_name}'"))?;
+    Ok(ClaimedPair {
+        pointer_id,
+        keyboard_id,
+        pointer_name,
+        added: true,
+    })
+}
+
+/// Park a pair's cursor in the bottom-right corner of the screen and mark the
+/// pair free. Its slaves are already unplugged (or never attached).
+fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
+    let screen = unsafe { x11::xlib::XDefaultScreen(display) };
+    let width = unsafe { x11::xlib::XDisplayWidth(display, screen) };
+    let height = unsafe { x11::xlib::XDisplayHeight(display, screen) };
+    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
+    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    unsafe {
+        x11::xinput2::XIWarpPointer(
+            display,
+            pointer_id,
+            0,
+            root,
+            0.0,
+            0.0,
+            0,
+            0,
+            f64::from((width - 1).max(0)),
+            f64::from((height - 1).max(0)),
+        );
+        x11::xlib::XSync(display, 0);
+        x11::xlib::XSetErrorHandler(previous_handler);
+    }
+    let atom = holder_atom(display);
+    if atom != 0 {
+        write_holder_mark(display, pointer_id, atom, b"");
+    }
+}
+
+/// Startup recovery: return pairs whose holder is provably gone (a driver
+/// that was killed) to the pool, parking their cursors, or with [`REMOVE_MASTERS_ENV`] remove them.
+/// A PID alone cannot identify a holder on a shared/remote X server or across
+/// restarts, so only versioned, same-domain holders are considered.
+pub(crate) fn release_orphaned_master_pairs() {
+    if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
         return;
     }
     let Ok(owner) = mpx_owner::Owner::current() else {
         return;
     };
+    let _op = MPX_OP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Ok(display) = open_display() else {
         return;
     };
-    // Prevent an ID from being removed/reused by another X client between our
-    // enumeration and removal. No network or arbitrary filesystem reads occur
-    // under this grab: owner checks inspect local procfs and kill(pid, 0).
-    unsafe {
-        x11::xlib::XGrabServer(display);
-    }
-    // A panic while the server is grabbed would freeze every other X client
-    // (the whole desktop) until this process dies. Catch it so the ungrab
-    // below always runs, and report it like any other incomplete recovery.
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        for (id, use_, name) in xi2_query_devices(display)? {
-            if use_ != x11::xinput2::XIMasterPointer {
+    let atom = holder_atom(display);
+    let mode = MasterMode::current();
+    // No network or arbitrary filesystem reads occur under this grab: holder
+    // checks inspect local procfs and kill(pid, 0).
+    let result = with_server_grabbed(display, || {
+        for (pointer_id, _, name) in xi2_master_pointers(display)? {
+            if !name.starts_with("CUA ") {
                 continue;
             }
-            let Some(candidate) = mpx_owner::Owner::from_pointer_name(&name) else {
-                continue;
+            let holder = pair_holder(
+                read_holder_mark(display, pointer_id, atom).as_deref(),
+                &name,
+            );
+            let creator_gone = || {
+                mpx_owner::Owner::from_pointer_name(&name)
+                    .is_some_and(|creator| creator.stale_in(&owner))
             };
-            if candidate.stale_in(&owner) {
-                remove_master_pointer(display, id)?;
-                tracing::info!(device_id = id, "removed orphaned Cua MPX master pair");
+            if mode.reaps(&holder, |holder| holder.stale_in(&owner), creator_gone) {
+                mode.retire(display, pointer_id, &name);
+                match mode {
+                    MasterMode::Pool => tracing::info!(
+                        device_id = pointer_id,
+                        "returned orphaned Cua MPX master pair to the pool"
+                    ),
+                    MasterMode::Remove => tracing::info!(
+                        device_id = pointer_id,
+                        "removed orphaned Cua MPX master pair"
+                    ),
+                }
             }
         }
         Ok(())
-    }));
-    unsafe {
-        x11::xlib::XUngrabServer(display);
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XCloseDisplay(display);
+    });
+    unsafe { x11::xlib::XCloseDisplay(display) };
+    if let Err(error) = result {
+        tracing::warn!("MPX orphan recovery incomplete: {error}");
     }
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!("MPX orphan recovery incomplete: {error}"),
-        Err(payload) => tracing::warn!(
-            "MPX orphan recovery panicked (server grab released): {}",
-            panic_payload_message(payload.as_ref())
-        ),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MasterMode {
+    Pool,
+    Remove,
+}
+
+impl MasterMode {
+    fn current() -> Self {
+        *MASTER_MODE
+            .get_or_init(|| Self::from_env(std::env::var(REMOVE_MASTERS_ENV).ok().as_deref()))
     }
+
+    fn from_env(value: Option<&str>) -> Self {
+        if value == Some("1") {
+            Self::Remove
+        } else {
+            Self::Pool
+        }
+    }
+
+    fn takes_from_pool(self) -> bool {
+        self == Self::Pool
+    }
+
+    fn removes_on_release(self) -> bool {
+        self == Self::Remove
+    }
+
+    fn reaps(
+        self,
+        holder: &PairHolder,
+        gone: impl Fn(&mpx_owner::Owner) -> bool,
+        creator_gone: impl FnOnce() -> bool,
+    ) -> bool {
+        match (self, holder) {
+            (_, PairHolder::Owner(owner)) => gone(owner),
+            (Self::Remove, PairHolder::Free) => creator_gone(),
+            _ => false,
+        }
+    }
+
+    fn retire(self, display: *mut x11::xlib::Display, pointer_id: i32, pointer_name: &str) {
+        if self.removes_on_release() {
+            if let Err(error) = remove_master_pointer(display, pointer_id, pointer_name) {
+                tracing::warn!(pointer_id, %error, "MPX master pair not removed");
+            }
+        } else {
+            free_master_pair(display, pointer_id);
+        }
+    }
+}
+
+/// Remove master pair `pointer_id` if it is still the master pointer named
+/// `pointer_name`, so an id the server has since reused for another master is
+/// left alone. A protocol error (the pair already gone) must not reach Xlib's
+/// default handler, which exits the process, so the removal is confirmed by
+/// reading the hierarchy back instead.
+fn remove_master_pointer(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+    pointer_name: &str,
+) -> Result<()> {
+    with_server_grabbed(display, || {
+        let present = || -> Result<bool> {
+            Ok(xi2_master_pointers(display)?
+                .iter()
+                .any(|(id, _, name)| *id == pointer_id && name == pointer_name))
+        };
+        if !present()? {
+            bail!("master pointer {pointer_id} is no longer {pointer_name:?}");
+        }
+        let mut return_pointer = None;
+        let mut return_keyboard = None;
+        for (device_id, use_, device_name) in xi2_query_devices(display)? {
+            if device_name == "Virtual core pointer" && use_ == x11::xinput2::XIMasterPointer {
+                return_pointer = Some(device_id);
+            } else if device_name == "Virtual core keyboard"
+                && use_ == x11::xinput2::XIMasterKeyboard
+            {
+                return_keyboard = Some(device_id);
+            }
+        }
+        let (Some(return_pointer), Some(return_keyboard)) = (return_pointer, return_keyboard)
+        else {
+            bail!("cannot remove MPX master without its virtual core return devices");
+        };
+
+        let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
+        let rc = unsafe {
+            let remove = change.remove();
+            (*remove)._type = x11::xinput2::XIRemoveMaster;
+            (*remove).deviceid = pointer_id;
+            (*remove).return_mode = x11::xinput2::XIAttachToMaster;
+            (*remove).return_pointer = return_pointer;
+            (*remove).return_keyboard = return_keyboard;
+            let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+            let rc = x11::xinput2::XIChangeHierarchy(display, &mut change, 1);
+            x11::xlib::XSync(display, 0);
+            x11::xlib::XSetErrorHandler(previous_handler);
+            rc
+        };
+        if rc != 0 {
+            bail!("XIChangeHierarchy(XIRemoveMaster) failed with status {rc}");
+        }
+        if present()? {
+            bail!("XIRemoveMaster left master pointer {pointer_id} in place");
+        }
+        Ok(())
+    })
 }
 
 fn create_uinput_pointer(name: &str) -> Result<VirtualDevice> {
@@ -991,7 +1343,7 @@ fn wait_for_slave_id(
     use_: i32,
     timeout: Duration,
 ) -> Result<i32> {
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = crate::interaction::operation_deadline(timeout);
     loop {
         for (device_id, seen_use, seen_name) in xi2_query_devices(display)? {
             if seen_use == use_ && seen_name == device_name {
@@ -1001,7 +1353,7 @@ fn wait_for_slave_id(
         if std::time::Instant::now() >= deadline {
             bail!("timed out waiting for X input slave device '{device_name}'");
         }
-        sleep(Duration::from_millis(50));
+        crate::interaction::pause(Duration::from_millis(50));
     }
 }
 
@@ -1438,21 +1790,6 @@ fn ewmh_activate_window(
     }
 }
 
-/// Foreground rung for X11 (`delivery_mode:"foreground"`): activate `xid`
-/// (EWMH `_NET_ACTIVE_WINDOW` + core input focus), confirm the transition
-/// against both the WM's active window and the X input-focus tree, then run
-/// `body` (which injects the input while the window holds focus). The target
-/// is left active afterwards; see [`foreground`] for the rationale and the
-/// deadline/watchdog behaviour. `settle_ms` is a minimum confirmation budget.
-pub fn with_x11_foreground<T>(
-    xid: u64,
-    settle_ms: u64,
-    body: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    with_x11_foreground_opts(xid, ForegroundOptions::from_settle_hint(settle_ms), body)
-        .map(|(value, _report)| value)
-}
-
 /// Activate `xid` and LEAVE it active (no restore) — the persistent foreground
 /// swap behind `bring_to_front`. Returns the window that was active before, so
 /// the caller can report/inspect it. Best-effort; returns `None` prior on a
@@ -1636,7 +1973,7 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
 
         let now = std::time::Instant::now();
         if start_at > now {
-            std::thread::sleep(start_at - now);
+            crate::interaction::pause(start_at - now);
         }
 
         // Press each drag straight from its virtual master (see
@@ -1660,7 +1997,7 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
                 emit_button(&mut device, item.drag.button, true)?;
             }
         }
-        sleep(Duration::from_millis(40));
+        crate::interaction::pause(Duration::from_millis(40));
 
         while active.iter().any(|item| item.current_step < item.steps) {
             let now = std::time::Instant::now();
@@ -1708,7 +2045,7 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
                 if let Some(deadline) = next_deadline {
                     let now = std::time::Instant::now();
                     if deadline > now {
-                        std::thread::sleep(deadline - now);
+                        crate::interaction::pause(deadline - now);
                     }
                 }
             }
@@ -2667,7 +3004,7 @@ fn pointer_effect(
     y: i32,
 ) -> PointerEffect {
     unsafe { x11::xlib::XSync(display, 0) };
-    sleep(EFFECT_SETTLE);
+    crate::interaction::pause(EFFECT_SETTLE);
     let after = root_region_pixels(x, y);
     let popups = new_popups(popups_before, mapped_popups(display));
     let foreign_window = foreign_window_effect(foreign_before);
@@ -2735,14 +3072,14 @@ pub fn send_virtual_pointer_click(
                     emit_button(&mut device, click.button, true)?;
                     // A real press and release are separate evdev frames; give
                     // the toolkit a press it can see before the release lands.
-                    sleep(Duration::from_millis(press_ms));
+                    crate::interaction::pause(Duration::from_millis(press_ms));
                     emit_button(&mut device, click.button, false)?;
                 }
                 // Multi-click cadence: keep press→press well under the toolkit
                 // double-click threshold (GTK default 250 ms) so count=2 lands
                 // as a real double-click, not two singles.
                 if count > 1 && i + 1 < count {
-                    sleep(Duration::from_millis(gap_ms));
+                    crate::interaction::pause(Duration::from_millis(gap_ms));
                 }
             }
             Ok(())
@@ -2834,7 +3171,7 @@ pub fn send_virtual_pointer_drag(
             }
             // Let the toolkit register the press (and arm its drag threshold)
             // before the first motion.
-            sleep(Duration::from_millis(40));
+            crate::interaction::pause(Duration::from_millis(40));
             let (mut last_x, mut last_y) = start;
             for step in 1..=steps {
                 let t = step as f64 / steps as f64;
@@ -2854,12 +3191,12 @@ pub fn send_virtual_pointer_drag(
                 }
                 last_x = ix;
                 last_y = iy;
-                sleep(step_delay);
+                crate::interaction::pause(step_delay);
             }
             // Relative motion accumulates libinput rounding; pin the release
             // to the exact end point before letting go.
             warp_master_pointer(display, ids, end.0, end.1)?;
-            sleep(Duration::from_millis(20));
+            crate::interaction::pause(Duration::from_millis(20));
             let mut device = device.lock().unwrap();
             emit_button(&mut device, drag.button, false)?;
             Ok(())
@@ -2927,13 +3264,15 @@ pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScrol
         if detents == 0 {
             return Ok(());
         }
+        prime_scroll_slave(display, ids, &device, scroll.x, scroll.y);
+        settle_pointer_enter(scroll.target_window);
         let unit = if scroll.ticks >= 0 { 1 } else { -1 };
         for _ in 0..detents {
             {
                 let mut device = device.lock().unwrap();
                 emit_scroll(&mut device, scroll.horizontal, unit)?;
             }
-            sleep(Duration::from_millis(CLICK_DELAY_MS));
+            crate::interaction::pause(Duration::from_millis(CLICK_DELAY_MS));
         }
         Ok(())
     })();
@@ -2944,6 +3283,113 @@ pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScrol
         x11::xlib::XCloseDisplay(display);
     }
     result
+}
+
+/// Where the server has the master pointer `pointer_id` now.
+fn master_pointer_position(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+) -> Option<(i32, i32)> {
+    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
+    let (mut root_ret, mut child_ret) = (0, 0);
+    let (mut rx, mut ry, mut wx, mut wy) = (0f64, 0f64, 0f64, 0f64);
+    let mut buttons = x11::xinput2::XIButtonState::default();
+    let mut mods = x11::xinput2::XIModifierState::default();
+    let mut group = x11::xinput2::XIModifierState::default();
+    let prev = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    let rc = unsafe {
+        x11::xinput2::XIQueryPointer(
+            display,
+            pointer_id,
+            root,
+            &mut root_ret,
+            &mut child_ret,
+            &mut rx,
+            &mut ry,
+            &mut wx,
+            &mut wy,
+            &mut buttons,
+            &mut mods,
+            &mut group,
+        )
+    };
+    unsafe { x11::xlib::XSetErrorHandler(prev) };
+    if !buttons.mask.is_null() {
+        unsafe { x11::xlib::XFree(buttons.mask as *mut _) };
+    }
+    (rc != 0).then(|| (rx.round() as i32, ry.round() as i32))
+}
+
+/// Emit a relative step on the uinput slave and wait until the server has
+/// moved the master to `expect`.
+fn step_and_confirm(
+    display: *mut x11::xlib::Display,
+    ids: MasterPointerIds,
+    device: &Mutex<VirtualDevice>,
+    dx: i32,
+    expect: (i32, i32),
+) -> bool {
+    if emit_relative_motion(&mut device.lock().unwrap(), dx, 0).is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        if master_pointer_position(display, ids.pointer_id) == Some(expect) {
+            return true;
+        }
+        sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+/// Make the uinput slave the master's last-used device before the first
+/// wheel detent.
+///
+/// After `XIWarpPointer` the first detent arrives as a slave switch (Qt's
+/// input log shows a valuator re-read ahead of every scroll, not only the
+/// first): the server sends a `DeviceChanged(SlaveSwitch)` first, and Qt
+/// answers it by re-reading the slave's scroll valuators with a synchronous
+/// `XIQueryDevice`. When that
+/// query runs after the server already applied the next detents, Qt takes the
+/// post-scroll value as its baseline and the detents cancel out: 3 down moved
+/// a Qt list 0 rows (trycua/cua#7369, Qt 5.15 and 6.4 on Xorg). A one-pixel
+/// step and back on the slave makes the switch happen now, with nothing to
+/// lose; [`settle_pointer_enter`] then waits until the target has handled it.
+fn prime_scroll_slave(
+    display: *mut x11::xlib::Display,
+    ids: MasterPointerIds,
+    device: &Mutex<VirtualDevice>,
+    x: i32,
+    y: i32,
+) {
+    let step = if x > 0 { -1 } else { 1 };
+    if step_and_confirm(display, ids, device, step, (x + step, y)) {
+        step_and_confirm(display, ids, device, -step, (x, y));
+    }
+}
+
+/// Wait until the target has handled the events the warp and the slave
+/// switch just caused.
+///
+/// Qt re-reads its scroll devices' valuators (a synchronous `XIQueryDevice`)
+/// when a pointer enters one of its windows and on a slave switch, because
+/// the valuator may have moved elsewhere. A wheel detent the server applied
+/// before that re-read is folded into Qt's baseline, so it is lost, and the
+/// detents read against the later baseline scroll the wrong way: 3 down moved
+/// a Qt list 0 or 2 detents (trycua/cua#7369). A `_NET_WM_PING` sent now sits
+/// behind those events in the target's queue, so its answer means the re-read
+/// is done and every detent from here on counts.
+fn settle_pointer_enter(target_window: u64) {
+    let Ok((conn, _)) = RustConnection::connect(None) else {
+        return;
+    };
+    let Ok(window) = Window::try_from(target_window) else {
+        return;
+    };
+    if sync_client(&conn, Some(window)) != ClientSync::Confirmed {
+        // No ping support or no answer: give the app's event loop a moment.
+        sleep(Duration::from_millis(60));
+    }
 }
 
 /// Pre-drag focus snapshot: the EWMH active window when a conforming WM is
@@ -2975,6 +3421,10 @@ unsafe extern "C" fn ignore_x_error(
 }
 
 fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
+    let cleanup = std::time::Instant::now() + crate::interaction::CLEANUP_CAP;
+    let nap = |wait: Duration| {
+        sleep(wait.min(cleanup.saturating_duration_since(std::time::Instant::now())))
+    };
     // Let the release/focus events from the drag settle before reading the
     // post-drag state, so we don't race the WM's own focus update.
     unsafe { x11::xlib::XSync(display, 0) };
@@ -2986,7 +3436,7 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
         if ewmh_active_window(display) == Some(prev) {
             let mut stable = 0;
             for _ in 0..4 {
-                sleep(Duration::from_millis(25));
+                nap(Duration::from_millis(25));
                 if ewmh_active_window(display) == Some(prev) {
                     stable += 1;
                 } else {
@@ -3019,19 +3469,21 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
             (Some(conn), Some(pid), Some(now)) => now != prev && is_own_dialog(conn, pid, now),
             _ => false,
         };
-        if own_dialog(ewmh_active_window(display)) {
+        if own_dialog(ewmh_active_window(display)) || !window_exists(display, prev) {
             return;
         }
-        sleep(Duration::from_millis(300));
+        nap(Duration::from_millis(150));
         let mut stable = 0;
-        for attempt in 0..15 {
+        let mut attempt = 0;
+        while std::time::Instant::now() < cleanup {
+            attempt += 1;
             let now = ewmh_active_window(display);
             if now == Some(prev) {
                 stable += 1;
                 if stable >= 3 {
                     return;
                 }
-            } else if own_dialog(now) {
+            } else if own_dialog(now) || !window_exists(display, prev) {
                 return;
             } else {
                 stable = 0;
@@ -3042,7 +3494,7 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
                 // updates. Bounce the core focus onto the window the WM
                 // believes active so the activation produces a real focus
                 // transition the WM can observe.
-                if attempt >= 2 {
+                if attempt > 2 {
                     if let Some(now_win) = now {
                         unsafe {
                             let prev_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
@@ -3055,12 +3507,12 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
                             x11::xlib::XSync(display, 0);
                             x11::xlib::XSetErrorHandler(prev_handler);
                         }
-                        sleep(Duration::from_millis(100));
+                        nap(Duration::from_millis(50));
                     }
                 }
                 ewmh_activate_window(display, prev, now.unwrap_or(0));
             }
-            sleep(Duration::from_millis(200));
+            nap(Duration::from_millis(50));
         }
         if stable == 0 {
             tracing::warn!("focus restore: WM did not re-activate 0x{prev:x}");
@@ -3091,6 +3543,18 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
         );
         x11::xlib::XSync(display, 0);
         x11::xlib::XSetErrorHandler(prev_handler);
+    }
+}
+
+/// Whether `window` still exists; a click that closed the saved window leaves
+/// nothing to restore.
+fn window_exists(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> bool {
+    unsafe {
+        let prev_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+        let mut attributes: x11::xlib::XWindowAttributes = std::mem::zeroed();
+        let exists = x11::xlib::XGetWindowAttributes(display, window, &mut attributes) != 0;
+        x11::xlib::XSetErrorHandler(prev_handler);
+        exists
     }
 }
 
@@ -3265,12 +3729,122 @@ fn connect_x11_for_input() -> Result<(RustConnection, usize)> {
     if let Some(reason) = crate::wayland::wayland_input_unavailable_reason() {
         bail!("{reason}");
     }
-    RustConnection::connect(None).map_err(|e| {
+    let (conn, screen) = RustConnection::connect(None).map_err(|e| {
         anyhow!(
             "cannot inject input: X11 connection failed (DISPLAY={:?}): {e}",
             std::env::var("DISPLAY").ok()
         )
-    })
+    })?;
+    action::fence(conn.stream())?;
+    Ok((conn, screen))
+}
+
+fn admitted<T, E: Into<anyhow::Error>>(send: impl FnOnce() -> Result<T, E>) -> Result<T> {
+    action::admit(send)?.map_err(Into::into)
+}
+
+/// How long dropping an abandoned call's [`Delivered`] waits for its
+/// releases. It bounds the wait only: the releasing thread is not stopped,
+/// and keeps the call's desktop lease until its X11 requests return.
+const ABANDONED_RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+/// XTest presses this call queued, and whether each is still held. A route
+/// releases what is held on its own connection, even after a failure.
+/// Abandoning the call shuts that connection, so the releases it still owes
+/// cannot go out there: dropping this then sends them on a fresh connection
+/// from a thread that holds the call's [`action::Action`], and with it the
+/// desktop, until those releases are done. The drop waits for them at most
+/// [`ABANDONED_RELEASE_WAIT`]; past it the thread still holds the desktop.
+/// The server ignores a release for a key or button that is already up.
+#[derive(Default)]
+struct Delivered(Vec<(u8, u8, bool)>);
+
+impl Delivered {
+    fn press<C>(
+        &mut self,
+        kind: u8,
+        detail: u8,
+        send: impl FnOnce() -> Result<C, x11rb::errors::ConnectionError>,
+    ) -> Result<C> {
+        let sent = admitted(send)?;
+        self.0.push((kind + 1, detail, true));
+        Ok(sent)
+    }
+
+    /// The release of the latest held `detail` pressed by `kind + 1` went out.
+    fn released(&mut self, release: u8, detail: u8) {
+        if let Some(press) = self
+            .0
+            .iter_mut()
+            .rev()
+            .find(|press| **press == (release, detail, true))
+        {
+            press.2 = false;
+        }
+    }
+
+    /// Release on `conn` whatever is still held, latest first.
+    fn release_held(&mut self, conn: &RustConnection) -> Result<()> {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let mut result = Ok(());
+        for (release, detail, held) in self.0.iter_mut().rev().filter(|press| press.2) {
+            *held = false;
+            if let Err(error) = conn.xtest_fake_input(*release, *detail, 0, x11rb::NONE, 0, 0, 0) {
+                result = result.and(Err(error.into()));
+            }
+        }
+        result
+    }
+
+    /// The server took every release: nothing is owed after abandon.
+    fn confirmed(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Delivered {
+    fn drop(&mut self) {
+        let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
+            return;
+        };
+        if self.0.is_empty() {
+            return;
+        }
+        let presses: Vec<_> = self.0.drain(..).collect();
+        let release = move |conn: &RustConnection| -> Result<()> {
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            for &(kind, detail, _) in presses.iter().rev() {
+                conn.xtest_fake_input(kind, detail, 0, x11rb::NONE, 0, 0, 0)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = send_abandoned(action, release) {
+            tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
+        }
+    }
+}
+
+/// Run `send` on a fresh connection for an abandoned call whose own
+/// connection is shut, holding `action` (and its desktop) until the server
+/// has taken what it sent.
+fn send_abandoned(
+    action: Arc<action::Action>,
+    send: impl FnOnce(&RustConnection) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _desktop = action;
+        let released = (|| -> Result<()> {
+            let (conn, _) = RustConnection::connect(None)?;
+            send(&conn)?;
+            conn.get_input_focus()?.reply()?;
+            Ok(())
+        })();
+        let _ = done.send(released);
+    });
+    finished.recv_timeout(ABANDONED_RELEASE_WAIT).map_err(|_| {
+        anyhow!("the X server did not take the events within {ABANDONED_RELEASE_WAIT:?}")
+    })?
 }
 
 /// Send a synthetic FocusIn event to a window without changing the actual X11 input focus.
@@ -3288,7 +3862,7 @@ pub fn send_focus_in(xid: u64) -> Result<()> {
         mode: NotifyMode::NORMAL,
     };
 
-    conn.send_event(false, window, EventMask::FOCUS_CHANGE, focus_in)?;
+    admitted(|| conn.send_event(false, window, EventMask::FOCUS_CHANGE, focus_in))?;
     conn.flush()?;
     Ok(())
 }
@@ -3306,7 +3880,7 @@ pub fn send_focus_out(xid: u64) -> Result<()> {
         mode: NotifyMode::NORMAL,
     };
 
-    conn.send_event(false, window, EventMask::FOCUS_CHANGE, focus_out)?;
+    admitted(|| conn.send_event(false, window, EventMask::FOCUS_CHANGE, focus_out))?;
     conn.flush()?;
     Ok(())
 }
@@ -3380,14 +3954,14 @@ pub fn send_click_with_modifiers(
         // The event mask selects recipients independently of the payload type.
         // Select the press client for both payloads so a press-only toolkit
         // binding (such as Tk's <Button-1>) receives one coherent click.
-        conn.send_event(false, target.window, EventMask::BUTTON_PRESS, press)?
+        admitted(|| conn.send_event(false, target.window, EventMask::BUTTON_PRESS, press))?
             .check()?;
-        sleep(Duration::from_millis(CLICK_DELAY_MS));
-        conn.send_event(false, target.window, EventMask::BUTTON_PRESS, release)?
+        crate::interaction::pause(Duration::from_millis(CLICK_DELAY_MS));
+        admitted(|| conn.send_event(false, target.window, EventMask::BUTTON_PRESS, release))?
             .check()?;
 
         if count > 1 {
-            sleep(Duration::from_millis(80));
+            crate::interaction::pause(Duration::from_millis(80));
         }
     }
     settle_synthetic_events(&conn);
@@ -3412,8 +3986,7 @@ pub fn send_button_down(xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
         state: KeyButMask::from(0u16),
         same_screen: true,
     };
-    conn.send_event(false, target.window, EventMask::BUTTON_PRESS, &press)?
-        .check()?;
+    admitted(|| conn.send_event(false, target.window, EventMask::BUTTON_PRESS, press))?.check()?;
     settle_synthetic_events(&conn);
     Ok(())
 }
@@ -3439,7 +4012,7 @@ pub fn send_motion(xid: u64, x: i32, y: i32, button: Option<u8>) -> Result<()> {
             .unwrap_or_else(|| KeyButMask::from(0u16)),
         same_screen: true,
     };
-    conn.send_event(false, target.window, EventMask::POINTER_MOTION, motion)?;
+    admitted(|| conn.send_event(false, target.window, EventMask::POINTER_MOTION, motion))?;
     conn.flush()?;
     settle_synthetic_events(&conn);
     Ok(())
@@ -3464,7 +4037,7 @@ pub fn send_button_up(xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
         state: button_state_mask(button),
         same_screen: true,
     };
-    conn.send_event(false, target.window, EventMask::BUTTON_RELEASE, &release)?
+    conn.send_event(false, target.window, EventMask::BUTTON_RELEASE, release)?
         .check()?;
     settle_synthetic_events(&conn);
     Ok(())
@@ -3473,6 +4046,13 @@ pub fn send_button_up(xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
 /// Type a string by sending KeyPress/KeyRelease events for each character.
 pub fn send_type_text(xid: u64, text: &str) -> Result<()> {
     send_type_text_with_delay(xid, text, 0)
+}
+
+/// Pause for `d` unless it is zero.
+fn pause_unless_zero(d: Duration) {
+    if !d.is_zero() {
+        crate::interaction::pause(d);
+    }
 }
 
 fn type_text_with_preflight<G>(
@@ -3533,7 +4113,8 @@ fn type_text_in_spare_batches<G>(
         per => mapping
             .keysyms
             .chunks(per)
-            .filter(|syms| syms.iter().all(|&s| s == 0))
+            .enumerate()
+            .filter(|&(i, syms)| is_spare_keycode(8 + i, syms))
             .count(),
     };
     let mut rest = text.chars().peekable();
@@ -3580,6 +4161,10 @@ fn type_text_in_spare_batches<G>(
 
 /// Type a string with an additional `inter_char_ms` delay between each character.
 pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Result<()> {
+    let pacing = TypePacing {
+        delay_ms: inter_char_ms,
+    };
+    let sent = std::cell::Cell::new(0usize);
     let (conn, _) = connect_x11_for_input()?;
     let window = xid as u32;
     let root = conn.setup().roots[0].root;
@@ -3591,6 +4176,7 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
         |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
         |keycode, needs_shift| {
             client.borrow_mut().record_recipient(keycode);
+            let pacing = client.borrow().pacing_for(keycode, pacing);
             let state = if needs_shift {
                 KeyButMask::SHIFT
             } else {
@@ -3628,14 +4214,18 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
                 same_screen: true,
             };
 
-            conn.send_event(false, window, EventMask::KEY_PRESS, press)?;
+            admitted(|| conn.send_event(false, window, EventMask::KEY_PRESS, press))?;
             // Start the hold interval after sending the press, not while it is buffered.
             conn.flush()?;
-            sleep(Duration::from_millis(KEY_DELAY_MS));
+            pause_unless_zero(pacing.hold());
             conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
             conn.flush()?;
-            if inter_char_ms > 0 {
-                sleep(Duration::from_millis(inter_char_ms));
+            client.borrow_mut().borrowed.mark_sent(keycode);
+            pause_unless_zero(pacing.gap());
+            sent.set(sent.get() + 1);
+            if pacing.batch_boundary(sent.get()) {
+                // Bound what the client has queued before sending more.
+                conn.get_input_focus()?.reply()?;
             }
             Ok(())
         },
@@ -3654,8 +4244,18 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
 /// argument because XTest always delivers to the focused window; the caller
 /// focuses the target by clicking it first. `\n`/`\t` map to Return/Tab.
 pub fn send_type_text_xtest(text: &str) -> Result<()> {
-    use x11rb::protocol::xtest::ConnectionExt as _;
+    send_type_text_xtest_paced(text, TypePacing::default())
+}
+
+/// [`send_type_text_xtest`] with the `delay_ms` contract in `pacing`.
+pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> {
     let (conn, _) = connect_x11_for_input()?;
+    type_text_xtest(&conn, text, pacing)
+}
+
+fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let sent = std::cell::Cell::new(0usize);
     let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
     // Shift keycode (modifier index 0) for shifted characters.
     let modmap = conn.get_modifier_mapping()?.reply()?;
@@ -3665,32 +4265,106 @@ pub fn send_type_text_xtest(text: &str) -> Result<()> {
         .get(..kpm)
         .and_then(|s| s.iter().copied().find(|&k| k != 0))
         .unwrap_or(50);
-    let client = RefCell::new(TextClient::new(&conn, None));
+    let caps_lock = CapsLockOff::engage(conn, modmap.keycodes.get(kpm..2 * kpm).unwrap_or(&[]))?;
+    let client = RefCell::new(TextClient::new(conn, None));
     type_text_in_spare_batches(
         text,
         &mapping,
         |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
         |keycode, needs_shift| {
             client.borrow_mut().record_recipient(keycode);
-            if needs_shift {
-                conn.xtest_fake_input(KEY_PRESS_EVENT, shift_kc, 0, x11rb::NONE, 0, 0, 0)?;
+            let pacing = client.borrow().pacing_for(keycode, pacing);
+            let mut delivered = Delivered::default();
+            for kc in needs_shift.then_some(shift_kc).into_iter().chain([keycode]) {
+                delivered.press(KEY_PRESS_EVENT, kc, || {
+                    conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
+                })?;
             }
-            conn.xtest_fake_input(KEY_PRESS_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
+            if !pacing.hold().is_zero() {
+                conn.flush()?;
+                pause_unless_zero(pacing.hold());
+            }
             conn.xtest_fake_input(KEY_RELEASE_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
             if needs_shift {
                 conn.xtest_fake_input(KEY_RELEASE_EVENT, shift_kc, 0, x11rb::NONE, 0, 0, 0)?;
             }
             conn.flush()?;
-            sleep(Duration::from_millis(KEY_DELAY_MS));
+            client.borrow_mut().borrowed.mark_sent(keycode);
+            delivered.confirmed();
+            pause_unless_zero(pacing.gap());
+            sent.set(sent.get() + 1);
+            if pacing.batch_boundary(sent.get()) {
+                // Bound what the server and client have queued before sending more.
+                conn.get_input_focus()?.reply()?;
+            }
             Ok(())
         },
         || client.borrow_mut().release(),
     )?;
+    drop(caps_lock);
     // Round-trip so the server delivers the final character's key events before
     // this short-lived connection drops (see send_key_xtest — keyboard XTEST
     // events queued on a connection that closes immediately can be lost).
     let _ = conn.get_input_focus()?.reply();
     Ok(())
+}
+
+struct CapsLockOff<'a> {
+    conn: &'a RustConnection,
+    keycode: u8,
+}
+
+impl<'a> CapsLockOff<'a> {
+    fn engage(conn: &'a RustConnection, lock_keycodes: &[u8]) -> Result<Option<Self>> {
+        let root = conn.setup().roots[0].root;
+        if !conn
+            .query_pointer(root)?
+            .reply()?
+            .mask
+            .contains(KeyButMask::LOCK)
+        {
+            return Ok(None);
+        }
+        let Some(keycode) = lock_keycodes.iter().copied().find(|&k| k != 0) else {
+            return Ok(None);
+        };
+        admitted(|| Self::tap(conn, keycode))?;
+        Ok(Some(Self { conn, keycode }))
+    }
+
+    fn tap(conn: &RustConnection, keycode: u8) -> Result<(), x11rb::errors::ConnectionError> {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, keycode, 0, x11rb::NONE, 0, 0, 0)?;
+        }
+        conn.flush()
+    }
+}
+
+/// Turn Caps Lock back on with `keycode`, unless the user already did.
+fn restore_caps_lock(conn: &RustConnection, keycode: u8) -> Result<()> {
+    let root = conn.setup().roots[0].root;
+    let mask = conn.query_pointer(root)?.reply()?.mask;
+    if !mask.contains(KeyButMask::LOCK) {
+        CapsLockOff::tap(conn, keycode)?;
+    }
+    Ok(())
+}
+
+impl Drop for CapsLockOff<'_> {
+    fn drop(&mut self) {
+        if restore_caps_lock(self.conn, self.keycode).is_ok() {
+            return;
+        }
+        let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
+            return;
+        };
+        let keycode = self.keycode;
+        let restore = move |conn: &RustConnection| restore_caps_lock(conn, keycode);
+        if let Err(error) = send_abandoned(action, restore) {
+            tracing::warn!("turning Caps Lock back on after an abandoned call failed: {error:#}");
+        }
+    }
 }
 
 /// Press a named key (with optional modifiers) into whatever window holds X
@@ -3760,16 +4434,20 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     };
 
     // Press modifiers (+ auto-Shift), tap the key, release in reverse order.
-    for &kc in &mod_keycodes {
-        conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)?;
+    let mut delivered = Delivered::default();
+    for kc in mod_keycodes
+        .iter()
+        .copied()
+        .chain(auto_shift_kc)
+        .chain([keycode])
+    {
+        delivered.press(KEY_PRESS_EVENT, kc, || {
+            conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
+        })?;
     }
-    if let Some(sk) = auto_shift_kc {
-        conn.xtest_fake_input(KEY_PRESS_EVENT, sk, 0, x11rb::NONE, 0, 0, 0)?;
-    }
-    conn.xtest_fake_input(KEY_PRESS_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
     // Flush modifiers and key-down before measuring the delivered hold interval.
     conn.flush()?;
-    sleep(Duration::from_millis(KEY_DELAY_MS));
+    crate::interaction::pause(Duration::from_millis(KEY_DELAY_MS));
     conn.xtest_fake_input(KEY_RELEASE_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
     if let Some(sk) = auto_shift_kc {
         conn.xtest_fake_input(KEY_RELEASE_EVENT, sk, 0, x11rb::NONE, 0, 0, 0)?;
@@ -3778,6 +4456,7 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
         conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)?;
     }
     conn.flush()?;
+    delivered.confirmed();
 
     // Round-trip so the server actually PROCESSES (delivers) the injected XTEST
     // key events before this function returns and drops its short-lived
@@ -3836,59 +4515,46 @@ pub fn send_click_xtest_desktop_with_modifiers(
         }
         modifier_keycodes.push(keycode);
     }
-    let mut pressed = Vec::new();
-    let mut button_pressed = false;
+    let mut delivered = Delivered::default();
     let gesture_result = (|| -> Result<()> {
         for &keycode in &modifier_keycodes {
-            conn.xtest_fake_input(KEY_PRESS_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
-            pressed.push(keycode);
+            delivered.press(KEY_PRESS_EVENT, keycode, || {
+                conn.xtest_fake_input(KEY_PRESS_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)
+            })?;
         }
         // Absolute pointer warp (MotionNotify, detail=0 => absolute) so the
         // button events that follow are delivered at (x, y).
-        conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0)?;
+        admitted(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0))?;
         let count = count.max(1);
         for click_index in 0..count {
-            let press =
-                conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)?;
+            let press = delivered.press(BUTTON_PRESS_EVENT, button, || {
+                conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)
+            })?;
             // Confirm delivery before sleeping; buffering both edges produces a zero-ms click.
             press.check()?;
-            button_pressed = true;
-            sleep(Duration::from_millis(CLICK_DELAY_MS));
+            crate::interaction::pause(Duration::from_millis(CLICK_DELAY_MS));
             conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?
                 .check()?;
-            button_pressed = false;
+            delivered.released(BUTTON_RELEASE_EVENT, button);
             if click_index + 1 < count {
                 // Keep the existing gap between completed click pairs.
-                sleep(Duration::from_millis(DOUBLE_CLICK_DELAY_MS));
+                crate::interaction::pause(Duration::from_millis(DOUBLE_CLICK_DELAY_MS));
             }
         }
         Ok(())
     })();
 
     // Attempt all releases after a partial failure. Do not strand buttons or modifiers.
-    let mut release_result: Result<()> = Ok(());
-    if button_pressed {
-        release_result = (|| -> Result<()> {
-            conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?
-                .check()?;
-            Ok(())
-        })();
-    }
-    for &keycode in pressed.iter().rev() {
-        if let Err(error) =
-            conn.xtest_fake_input(KEY_RELEASE_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)
-        {
-            if release_result.is_ok() {
-                release_result = Err(error.into());
-            }
-        }
-    }
+    let release_result = delivered.release_held(&conn);
     // Complete queued modifier releases before the short-lived connection closes,
     // while preserving the primary gesture or cleanup error when one exists.
     let completion_result = (|| -> Result<()> {
         conn.get_input_focus()?.reply()?;
         Ok(())
     })();
+    if completion_result.is_ok() {
+        delivered.confirmed();
+    }
     drop(guards);
     gesture_result?;
     release_result?;
@@ -3901,7 +4567,7 @@ pub fn send_move_xtest_desktop(x: i32, y: i32) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
     let (conn, screen_num) = connect_x11_for_input()?;
     let root = conn.setup().roots[screen_num].root;
-    conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0)?;
+    admitted(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0))?;
     conn.flush()?;
     let _ = conn.get_input_focus()?.reply();
     Ok(())
@@ -3920,16 +4586,21 @@ pub fn send_scroll_xtest_desktop(x: i32, y: i32, direction: &str, amount: usize)
     };
     let (conn, screen_num) = connect_x11_for_input()?;
     let root = conn.setup().roots[screen_num].root;
-    conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0)?;
+    admitted(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0))?;
+    let mut delivered = Delivered::default();
     for _ in 0..amount.max(1) {
-        conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)?;
+        delivered.press(BUTTON_PRESS_EVENT, button, || {
+            conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)
+        })?;
         conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?;
     }
     conn.flush()?;
+    delivered.confirmed();
     let _ = conn.get_input_focus()?.reply();
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn send_drag_xtest_desktop_with_modifiers(
     from_x: i32,
     from_y: i32,
@@ -3956,50 +4627,55 @@ pub fn send_drag_xtest_desktop_with_modifiers(
     }
     let steps = steps.max(1);
     let delay = duration_ms / steps as u64;
-    let mut pressed_modifiers = Vec::new();
-    let mut button_pressed = false;
+    let mut delivered = Delivered::default();
 
     let gesture_result = (|| -> Result<()> {
         for &keycode in &modifier_keycodes {
-            conn.xtest_fake_input(KEY_PRESS_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
-            pressed_modifiers.push(keycode);
+            delivered.press(KEY_PRESS_EVENT, keycode, || {
+                conn.xtest_fake_input(KEY_PRESS_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)
+            })?;
         }
-        conn.xtest_fake_input(
-            MOTION_NOTIFY_EVENT,
-            0,
-            0,
-            root,
-            from_x as i16,
-            from_y as i16,
-            0,
-        )?;
-        conn.xtest_fake_input(
-            BUTTON_PRESS_EVENT,
-            button,
-            0,
-            root,
-            from_x as i16,
-            from_y as i16,
-            0,
-        )?;
-        button_pressed = true;
-        conn.flush()?;
-        for step in 1..=steps {
-            let t = step as f64 / steps as f64;
-            let x = from_x as f64 + (to_x - from_x) as f64 * t;
-            let y = from_y as f64 + (to_y - from_y) as f64 * t;
+        admitted(|| {
             conn.xtest_fake_input(
                 MOTION_NOTIFY_EVENT,
                 0,
                 0,
                 root,
-                x.round() as i16,
-                y.round() as i16,
+                from_x as i16,
+                from_y as i16,
                 0,
-            )?;
+            )
+        })?;
+        delivered.press(BUTTON_PRESS_EVENT, button, || {
+            conn.xtest_fake_input(
+                BUTTON_PRESS_EVENT,
+                button,
+                0,
+                root,
+                from_x as i16,
+                from_y as i16,
+                0,
+            )
+        })?;
+        conn.flush()?;
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            let x = from_x as f64 + (to_x - from_x) as f64 * t;
+            let y = from_y as f64 + (to_y - from_y) as f64 * t;
+            admitted(|| {
+                conn.xtest_fake_input(
+                    MOTION_NOTIFY_EVENT,
+                    0,
+                    0,
+                    root,
+                    x.round() as i16,
+                    y.round() as i16,
+                    0,
+                )
+            })?;
             conn.flush()?;
             if delay > 0 {
-                sleep(Duration::from_millis(delay));
+                crate::interaction::pause(Duration::from_millis(delay));
             }
         }
         conn.xtest_fake_input(
@@ -4011,39 +4687,18 @@ pub fn send_drag_xtest_desktop_with_modifiers(
             to_y as i16,
             0,
         )?;
-        button_pressed = false;
+        delivered.released(BUTTON_RELEASE_EVENT, button);
         Ok(())
     })();
 
     // Always attempt to release the button and every modifier queued above,
     // including when a later motion request fails.
-    let mut cleanup_result: Result<()> = Ok(());
-    if button_pressed {
-        if let Err(error) = conn.xtest_fake_input(
-            BUTTON_RELEASE_EVENT,
-            button,
-            0,
-            root,
-            to_x as i16,
-            to_y as i16,
-            0,
-        ) {
-            cleanup_result = Err(error.into());
-        }
-    }
-    for &keycode in pressed_modifiers.iter().rev() {
-        if let Err(error) =
-            conn.xtest_fake_input(KEY_RELEASE_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)
-        {
-            if cleanup_result.is_ok() {
-                cleanup_result = Err(error.into());
-            }
-        }
-    }
+    let mut cleanup_result = delivered.release_held(&conn);
     if let Err(error) = conn.flush() {
-        if cleanup_result.is_ok() {
-            cleanup_result = Err(error.into());
-        }
+        cleanup_result = cleanup_result.and(Err(error.into()));
+    }
+    if cleanup_result.is_ok() {
+        delivered.confirmed();
     }
     let _ = conn.get_input_focus()?.reply();
     drop(guards);
@@ -4120,7 +4775,7 @@ fn send_key_to_target(
             state,
             same_screen: true,
         };
-        conn.send_event(false, window, event_mask, event)
+        admitted(|| conn.send_event(false, window, event_mask, event))
     };
 
     let mut state_bits = 0u16;
@@ -4137,7 +4792,7 @@ fn send_key_to_target(
     send_key_event(KEY_PRESS_EVENT, keycode, state, EventMask::KEY_PRESS)?;
     // Otherwise X11 receives both transitions together after the sleep.
     conn.flush()?;
-    sleep(Duration::from_millis(KEY_DELAY_MS));
+    crate::interaction::pause(Duration::from_millis(KEY_DELAY_MS));
     send_key_event(KEY_RELEASE_EVENT, keycode, state, EventMask::KEY_RELEASE)?;
     for &(modifier_keycode, modifier_mask) in modifier_keycodes.iter().rev() {
         send_key_event(
@@ -4252,11 +4907,247 @@ pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
 }
 
 #[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn an_x11_send_past_its_action_is_refused_before_it_is_queued() {
+        let action = action::Action::new(Duration::from_secs(60));
+        let _bound = action::bind(action.clone());
+        assert_eq!(admitted(|| Ok::<_, anyhow::Error>(1)).unwrap(), 1);
+        action.abandon();
+        admitted(|| -> Result<()> { panic!("queued after abandon") }).unwrap_err();
+
+        let _expired = action::bind(action::Action::new(Duration::ZERO));
+        admitted(|| -> Result<()> { panic!("queued past the deadline") }).unwrap_err();
+    }
+
+    #[test]
+    fn a_drag_abandoned_after_its_press_still_releases_the_button() {
+        use std::io::{BufRead, BufReader};
+        struct Server(std::process::Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut server = Server(
+            std::process::Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("install xvfb to run X11 input tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let display = format!(":{}", number.trim());
+        let _display = crate::test_env::x11_display(&display);
+        let action = action::Action::new(Duration::from_secs(60));
+        let dragging = {
+            let action = action.clone();
+            std::thread::spawn(move || {
+                let _bound = action::bind(action);
+                send_drag_xtest_desktop_with_modifiers(10, 10, 200, 200, 1, 3000, 30, &[])
+            })
+        };
+        let (observer, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = observer.setup().roots[screen].root;
+        let held = || {
+            let mask = observer.query_pointer(root).unwrap().reply().unwrap().mask;
+            mask.contains(KeyButMask::BUTTON1)
+        };
+        let pressed_by = std::time::Instant::now() + Duration::from_secs(2);
+        while !held() {
+            assert!(
+                std::time::Instant::now() < pressed_by,
+                "the drag never pressed"
+            );
+            sleep(Duration::from_millis(20));
+        }
+        action.abandon();
+        dragging.join().unwrap().unwrap_err();
+        assert!(!held(), "the abandoned drag left button 1 held");
+    }
+}
+
+#[cfg(test)]
+mod spare_keycode_restore_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::protocol::Event;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    const TEXT: &str = "\u{4e2d}\u{6587}\u{8f93}\u{5165}\u{6cd5}\u{6d4b}\u{8bd5}";
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn a_client_without_ping_looks_its_spare_keycodes_up_before_they_are_restored() {
+        assert_eq!(type_into_a_late_reader(false, SPARE_KEYCODE_IDLE / 3), TEXT);
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn a_client_that_answers_the_ping_before_its_lookups_still_reads_them() {
+        assert_eq!(type_into_a_late_reader(true, SPARE_KEYCODE_IDLE / 3), TEXT);
+    }
+
+    /// The known limit: nothing proves a client has looked its keys up, so
+    /// one slower than the idle window reads the restored keymap.
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn a_client_that_looks_up_after_the_idle_window_reads_no_symbol() {
+        let typed = type_into_a_late_reader(false, SPARE_KEYCODE_IDLE * 3);
+        assert_eq!(typed, "?".repeat(TEXT.chars().count()));
+    }
+
+    fn type_into_a_late_reader(answers_ping: bool, lookup_after: Duration) -> String {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run spare keycode tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let display = format!(":{}", number.trim());
+        let (reader, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = reader.setup().roots[screen].root;
+        let win = reader.generate_id().unwrap();
+        reader
+            .create_window(
+                0,
+                win,
+                root,
+                0,
+                0,
+                50,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS),
+            )
+            .unwrap();
+        if answers_ping {
+            let atom = |name: &str| {
+                reader
+                    .intern_atom(false, name.as_bytes())
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .atom
+            };
+            let (protocols, ping) = (atom("WM_PROTOCOLS"), atom("_NET_WM_PING"));
+            reader
+                .change_property32(PropMode::REPLACE, win, protocols, AtomEnum::ATOM, &[ping])
+                .unwrap();
+        }
+        reader.map_window(win).unwrap();
+        reader
+            .set_input_focus(InputFocus::PARENT, win, 0u32)
+            .unwrap();
+        reader.get_input_focus().unwrap().reply().unwrap();
+
+        let count = TEXT.chars().count();
+        let typed = std::thread::spawn(move || {
+            let mut keys = Vec::new();
+            let mut ready: Option<Instant> = None;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ready.is_none_or(|at| at.elapsed() < lookup_after) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the reader saw {} of {count} keys and was not ready within 5 s",
+                    keys.len()
+                );
+                let Some(event) = reader.poll_for_event().unwrap() else {
+                    sleep(Duration::from_millis(1));
+                    continue;
+                };
+                match event {
+                    Event::KeyPress(press) => {
+                        keys.push(press.detail);
+                        if !answers_ping && keys.len() == count {
+                            ready = Some(Instant::now());
+                        }
+                    }
+                    Event::ClientMessage(mut pong) if answers_ping => {
+                        pong.response_type = CLIENT_MESSAGE_EVENT;
+                        pong.window = root;
+                        let mask =
+                            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT;
+                        reader.send_event(false, root, mask, pong).unwrap();
+                        reader.flush().unwrap();
+                        if keys.len() == count && ready.is_none() {
+                            ready = Some(Instant::now());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            keys.iter()
+                .map(|&keycode| {
+                    let keysym = reader
+                        .get_keyboard_mapping(keycode, 1)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .keysyms[0];
+                    let ch = char::from_u32(keysym.wrapping_sub(0x0100_0000));
+                    ch.unwrap_or('?')
+                })
+                .collect::<String>()
+        });
+
+        let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
+        let mapping = conn.get_keyboard_mapping(8, 248).unwrap().reply().unwrap();
+        let client = RefCell::new(TextClient::new(&conn, None));
+        type_text_in_spare_batches(
+            TEXT,
+            &mapping,
+            |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
+            |keycode, _| {
+                client.borrow_mut().record_recipient(keycode);
+                let pacing = client.borrow().pacing_for(keycode, TypePacing::default());
+                assert_eq!(pacing.delay_ms, KEY_DELAY_MS);
+                for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+                    conn.xtest_fake_input(kind, keycode, 0, x11rb::NONE, 0, 0, 0)?;
+                }
+                conn.flush()?;
+                client.borrow_mut().borrowed.mark_sent(keycode);
+                pause_unless_zero(pacing.hold() + pacing.gap());
+                Ok(())
+            },
+            || client.borrow_mut().release(),
+        )
+        .unwrap();
+
+        typed.join().unwrap()
+    }
+}
+
+#[cfg(test)]
 mod own_dialog_tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    use x11rb::protocol::{xproto::*, Event};
+    use x11rb::protocol::Event;
     use x11rb::wrapper::ConnectionExt as _;
 
     struct Server(std::process::Child);
@@ -4339,16 +5230,26 @@ mod own_dialog_tests {
         conn.get_input_focus().unwrap().reply().unwrap();
         let cname = std::ffi::CString::new(name.clone()).unwrap();
         let display = open_named_display(cname.as_ptr()).unwrap();
+        // One fake WM for the whole test. Only one client may select
+        // SubstructureRedirect on the root, and the server releases a closed
+        // client's selection when it gets to that disconnect, not when the
+        // client drops it, so a second WM connection can get BadAccess.
+        let wm = std::sync::Arc::new(RustConnection::connect(Some(&name)).unwrap().0);
+        wm.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        // Each case starts with no activation left over from the one before.
+        let drain = |wm: &RustConnection| {
+            wm.get_input_focus().unwrap().reply().unwrap();
+            while wm.poll_for_event().unwrap().is_some() {}
+        };
         // The WM honors every activation, except the first delayed request opens a dialog.
         for delayed in [false, true] {
-            let (wm, _) = RustConnection::connect(Some(&name)).unwrap();
-            wm.change_window_attributes(
-                root,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
-            )
-            .unwrap()
-            .check()
-            .unwrap();
+            drain(&wm);
             set32(
                 &conn,
                 root,
@@ -4361,6 +5262,7 @@ mod own_dialog_tests {
             conn.get_input_focus().unwrap().reply().unwrap();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let done = stop.clone();
+            let wm = wm.clone();
             let thread = std::thread::spawn(move || {
                 let mut first = delayed;
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4390,7 +5292,183 @@ mod own_dialog_tests {
             thread.join().unwrap();
             assert_eq!(focus, if delayed { dialog } else { main });
         }
+        // A click that closed the saved window leaves nothing to re-activate.
+        drain(&wm);
+        set32(
+            &conn,
+            root,
+            "_NET_ACTIVE_WINDOW",
+            AtomEnum::WINDOW,
+            &[sibling],
+        );
+        conn.destroy_window(main).unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        restore_focus_state(
+            display,
+            &SavedFocus {
+                ewmh_active: Some(main.into()),
+                core_focus: 0,
+                core_revert_to: 0,
+            },
+        );
+        let mut activations = 0;
+        while let Some(event) = wm.poll_for_event().unwrap() {
+            activations += usize::from(matches!(event, Event::ClientMessage(_)));
+        }
+        assert_eq!(activations, 0);
         unsafe { x11::xlib::XCloseDisplay(display) };
+    }
+}
+
+#[cfg(test)]
+mod caps_lock_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::protocol::Event;
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn locked(conn: &RustConnection, root: Window) -> bool {
+        let mask = conn.query_pointer(root).unwrap().reply().unwrap().mask;
+        mask.contains(KeyButMask::LOCK)
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn xtest_typing_keeps_case_under_caps_lock() {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run caps lock tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let (conn, screen) = RustConnection::connect(Some(&format!(":{}", number.trim()))).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let win = conn.generate_id().unwrap();
+        conn.create_window(
+            0,
+            win,
+            root,
+            0,
+            0,
+            50,
+            50,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS),
+        )
+        .unwrap();
+        conn.map_window(win).unwrap();
+        conn.set_input_focus(InputFocus::PARENT, win, 0u32).unwrap();
+        let modmap = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let kpm = modmap.keycodes_per_modifier() as usize;
+        let lock = modmap.keycodes[kpm..2 * kpm]
+            .iter()
+            .copied()
+            .find(|&k| k != 0)
+            .unwrap();
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, lock, 0, x11rb::NONE, 0, 0, 0)
+                .unwrap();
+        }
+        conn.get_input_focus().unwrap().reply().unwrap();
+        assert!(locked(&conn, root));
+
+        type_text_xtest(&conn, "Hello é", TypePacing::default()).unwrap();
+
+        let mapping = conn.get_keyboard_mapping(8, 248).unwrap().reply().unwrap();
+        let per = mapping.keysyms_per_keycode as usize;
+        let mut typed = String::new();
+        while let Some(event) = conn.poll_for_event().unwrap() {
+            let Event::KeyPress(press) = event else {
+                continue;
+            };
+            if press.detail == lock {
+                continue;
+            }
+            assert!(!press.state.contains(KeyButMask::LOCK));
+            let syms = &mapping.keysyms[(press.detail as usize - 8) * per..];
+            let alphabetic = char::from_u32(syms[0]).is_some_and(|c| c.is_ascii_lowercase());
+            let shifted = press.state.contains(KeyButMask::SHIFT)
+                ^ (alphabetic && press.state.contains(KeyButMask::LOCK));
+            if let Some(c) =
+                char::from_u32(syms[usize::from(shifted)]).filter(char::is_ascii_graphic)
+            {
+                typed.push(c);
+            }
+        }
+        assert_eq!(typed, "Hello");
+        assert!(locked(&conn, root));
+    }
+
+    #[test]
+    #[ignore = "starts its own Xvfb"]
+    fn abandoned_xtest_typing_turns_caps_lock_back_on() {
+        let mut server = Server(
+            Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("install xvfb to run caps lock tests"),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let display = format!(":{}", number.trim());
+        let _display = crate::test_env::x11_display(&display);
+        let (conn, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let modmap = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let kpm = modmap.keycodes_per_modifier() as usize;
+        let lock = modmap.keycodes[kpm..2 * kpm]
+            .iter()
+            .copied()
+            .find(|&k| k != 0)
+            .unwrap();
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, lock, 0, x11rb::NONE, 0, 0, 0)
+                .unwrap();
+        }
+        conn.get_input_focus().unwrap().reply().unwrap();
+        assert!(locked(&conn, root));
+
+        let action = action::Action::new(Duration::from_secs(60));
+        let typing = {
+            let action = action.clone();
+            std::thread::spawn(move || {
+                let _bound = action::bind(action);
+                send_type_text_xtest_paced(&"a".repeat(200), TypePacing { delay_ms: 50 })
+            })
+        };
+        let unlocked_by = std::time::Instant::now() + Duration::from_secs(2);
+        while locked(&conn, root) {
+            assert!(
+                std::time::Instant::now() < unlocked_by,
+                "the typing never turned Caps Lock off"
+            );
+            sleep(Duration::from_millis(20));
+        }
+        action.abandon();
+        typing.join().unwrap().unwrap_err();
+        assert!(
+            locked(&conn, root),
+            "the abandoned typing left Caps Lock off"
+        );
     }
 }
 
@@ -4455,6 +5533,67 @@ mod key_name_alias_tests {
                 ("restore", 10),
             ]
         );
+    }
+
+    #[test]
+    fn spare_keycodes_skip_keycode_8() {
+        let mut mapping = GetKeyboardMappingReply {
+            keysyms_per_keycode: 2,
+            sequence: 0,
+            keysyms: vec![0, 0, 0, 0, 'a' as u32, 'A' as u32],
+        };
+        let mut reserve = || reserve_spare_keycode(&mut mapping, 0x100_4f60, |_, _, _, _| Ok(()));
+        assert_eq!(reserve().unwrap().0, 9);
+        assert_eq!(
+            reserve().unwrap_err().to_string(),
+            "no spare keycode available to remap keysym 0x1004F60"
+        );
+    }
+
+    #[test]
+    fn the_virtual_keyboard_warm_up_keycode_is_never_borrowed() {
+        let mut keysyms = vec![0; (255 - 8 + 1) * 2];
+        let free = |keycode: usize| (keycode - 8) * 2;
+        keysyms[free(255)..free(255) + 2].copy_from_slice(&['a' as u32, 'A' as u32]);
+        keysyms[..free(247)].fill('b' as u32);
+        keysyms[free(249)..free(255)].fill('b' as u32);
+        let mut mapping = GetKeyboardMappingReply {
+            keysyms_per_keycode: 2,
+            sequence: 0,
+            keysyms,
+        };
+        let mut reserve = || reserve_spare_keycode(&mut mapping, 0x100_4f60, |_, _, _, _| Ok(()));
+        assert_eq!(reserve().unwrap().0, 247);
+        assert!(reserve().is_err());
+    }
+
+    #[test]
+    fn text_batches_do_not_count_keycode_8_as_spare() {
+        let mapping = GetKeyboardMappingReply {
+            keysyms_per_keycode: 2,
+            sequence: 0,
+            keysyms: vec![0, 0, 0, 0, 'a' as u32, 'A' as u32],
+        };
+        let mut events = Vec::new();
+        type_text_in_spare_batches(
+            "你好",
+            &mapping,
+            |ch, mapping| {
+                reserve_spare_keycode(
+                    mapping,
+                    super::mpx_keyboard::keysym_for_char(ch),
+                    |_, _, _, _| Ok(()),
+                )
+                .map(|(keycode, guard)| (keycode, Some(guard)))
+            },
+            |keycode, _| {
+                events.push(keycode);
+                Ok(())
+            },
+            || true,
+        )
+        .unwrap();
+        assert_eq!(events, [9, 9]);
     }
 
     #[test]
@@ -4597,6 +5736,65 @@ impl Drop for RemappedKeycode<'_> {
     }
 }
 
+/// The spare keycodes one text has borrowed and when it last sent a key on
+/// one. They stay bound until [`SPARE_KEYCODE_IDLE`] after that key:
+/// `restore` waits out the rest of it, and so does dropping this.
+pub(crate) struct BorrowedKeycodes<'a> {
+    guards: Vec<RemappedKeycode<'a>>,
+    last_key: Option<Instant>,
+}
+
+impl<'a> BorrowedKeycodes<'a> {
+    fn new(guards: Vec<RemappedKeycode<'a>>) -> Self {
+        Self {
+            guards,
+            last_key: None,
+        }
+    }
+
+    fn push(&mut self, guard: RemappedKeycode<'a>) {
+        self.guards.push(guard);
+    }
+
+    fn contains(&self, keycode: u8) -> bool {
+        self.guards.iter().any(|guard| guard.keycode == keycode)
+    }
+
+    /// A key on `keycode` was just sent.
+    fn mark_sent(&mut self, keycode: u8) {
+        if self.contains(keycode) {
+            self.last_key = Some(Instant::now());
+        }
+    }
+
+    fn idle_left(&self) -> Duration {
+        self.last_key.map_or(Duration::ZERO, |at| {
+            SPARE_KEYCODE_IDLE.saturating_sub(at.elapsed())
+        })
+    }
+
+    fn restore(&mut self) {
+        sleep(self.idle_left());
+        self.guards.clear();
+        self.last_key = None;
+    }
+}
+
+impl Drop for BorrowedKeycodes<'_> {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Whether a text may borrow `keycode`: every keysym slot is NoSymbol (0) — i.e.
+/// completely unused — so borrowing it cannot clobber a real key. Keycode 8 is
+/// evdev KEY_RESERVED, which a virtual keyboard cannot send, and the virtual
+/// keyboard's warm-up taps its own keycode, so neither is ever borrowed.
+fn is_spare_keycode(keycode: usize, keysyms: &[u32]) -> bool {
+    let warm_up = usize::from(mpx_keyboard::WARM_UP_X_KEYCODE);
+    keycode > 8 && keycode != warm_up && keysyms.iter().all(|&s| s == 0)
+}
+
 /// Reserve a fully unused keycode for `keysym`, calling `bind` before updating
 /// the local mapping. Returns the keycode and the value produced by `bind`.
 fn reserve_spare_keycode<G>(
@@ -4609,15 +5807,14 @@ fn reserve_spare_keycode<G>(
         bail!("empty keyboard mapping; cannot remap keysym 0x{keysym:X}");
     }
 
-    // Find a keycode whose every keysym slot is NoSymbol (0) — i.e. completely
-    // unused — so borrowing it cannot clobber a real key. Scan high-to-low:
-    // high keycodes are far likelier to be free than the low, populated ones.
+    // Scan high-to-low: high keycodes are far likelier to be free than the
+    // low, populated ones.
     let spare = mapping
         .keysyms
         .chunks(per)
         .enumerate()
         .rev()
-        .find(|(_, syms)| syms.iter().all(|&s| s == 0))
+        .find(|&(i, syms)| is_spare_keycode(8 + i, syms))
         .map(|(i, _)| (8 + i) as u8)
         .ok_or_else(|| anyhow!("no spare keycode available to remap keysym 0x{keysym:X}"))?;
 
@@ -4697,7 +5894,7 @@ enum ClientSync {
 struct TextClient<'a> {
     conn: &'a RustConnection,
     target: Option<Window>,
-    borrowed: Vec<RemappedKeycode<'a>>,
+    borrowed: BorrowedKeycodes<'a>,
     sent: Vec<Window>,
     unanswered: Vec<Window>,
 }
@@ -4707,7 +5904,7 @@ impl<'a> TextClient<'a> {
         Self {
             conn,
             target,
-            borrowed: Vec::new(),
+            borrowed: BorrowedKeycodes::new(Vec::new()),
             sent: Vec::new(),
             unanswered: Vec::new(),
         }
@@ -4721,13 +5918,23 @@ impl<'a> TextClient<'a> {
     }
 
     fn record_recipient(&mut self, keycode: u8) {
-        if !self.borrowed.iter().any(|guard| guard.keycode == keycode) {
+        if !self.borrowed.contains(keycode) {
             return;
         }
         if let Some(window) = self.recipient() {
             if !self.sent.contains(&window) {
                 self.sent.push(window);
             }
+        }
+    }
+
+    fn pacing_for(&self, keycode: u8, pacing: TypePacing) -> TypePacing {
+        if self.borrowed.contains(keycode) {
+            TypePacing {
+                delay_ms: pacing.delay_ms.max(KEY_DELAY_MS),
+            }
+        } else {
+            pacing
         }
     }
 
@@ -4745,7 +5952,7 @@ impl<'a> TextClient<'a> {
         for &window in &sent {
             self.ping(window);
         }
-        self.borrowed.clear();
+        self.borrowed.restore();
         let unanswered = std::mem::take(&mut self.unanswered);
         !sent.iter().any(|window| unanswered.contains(window))
     }
@@ -4947,10 +6154,10 @@ exit 0"#,
 mod path_tests {
     use super::{
         click_event_target, create_uinput_pointer, ensure_master_pointer_for_session,
-        guarded_uinput_creation, is_uinput_unavailable, kde_x11_uinput_hotplug_is_unsafe,
-        master_pointer_name, modifiers_to_state, mpx_op_guard, normalize_uinput_device_name,
-        path_cumulative, point_on_path, real_pointer_capabilities_available, sample_function,
-        slave_pointer_name, EVDEV_UINPUT_NAME_MAX_BYTES, UINPUT_POINTER_SUFFIX,
+        guarded_uinput_creation, is_uinput_unavailable, master_pointer_name, modifiers_to_state,
+        mpx_op_guard, normalize_uinput_device_name, path_cumulative, point_on_path,
+        real_pointer_capabilities_available, sample_function, slave_pointer_name,
+        EVDEV_UINPUT_NAME_MAX_BYTES, UINPUT_POINTER_SUFFIX,
     };
     use x11rb::protocol::xproto::{EventMask, KeyButMask};
 
@@ -5101,7 +6308,7 @@ mod path_tests {
     }
 
     #[test]
-    fn an_end_without_tracked_popups_removes_the_master_at_once() {
+    fn an_end_without_tracked_popups_releases_the_master_at_once() {
         let _op = mpx_op_lock();
         end_session_after_click("popup-test-no-popup", &[]);
         assert_eq!(popup_removal_due("popup-test-no-popup"), None);
@@ -5137,7 +6344,7 @@ mod path_tests {
     }
 
     #[test]
-    fn a_popup_that_remaps_during_the_quiet_wait_keeps_the_master_until_the_deadline() {
+    fn a_popup_that_remaps_during_the_quiet_wait_holds_the_master_until_the_deadline() {
         use super::{popup_wait_over, MPX_POPUP_QUIET};
         let now = std::time::Instant::now();
         let deadline = now + std::time::Duration::from_secs(60);
@@ -5211,7 +6418,6 @@ mod path_tests {
                 pointer_id: 90,
                 keyboard_id: 91,
                 _slave_pointer_id: 92,
-                slave_keyboard_id: None,
             },
         );
         assert_eq!(popup_owner_guard(90_001).unwrap().1, "popup-owner-live");
@@ -5225,7 +6431,6 @@ mod path_tests {
                 pointer_id: 93,
                 keyboard_id: 94,
                 _slave_pointer_id: 95,
-                slave_keyboard_id: None,
             },
         );
         assert_eq!(popup_owner_guard(90_001).unwrap().1, "popup-owner-next");
@@ -5349,54 +6554,7 @@ mod path_tests {
     }
 
     #[test]
-    fn kde_x11_sessions_disable_uinput_pointer_hotplug() {
-        assert!(kde_x11_uinput_hotplug_is_unsafe(
-            Some("x11"),
-            Some("KDE"),
-            None,
-            None,
-            None,
-            Some(":0"),
-            None,
-        ));
-        assert!(kde_x11_uinput_hotplug_is_unsafe(
-            Some("x11"),
-            Some("KDE"),
-            None,
-            None,
-            None,
-            Some(":0"),
-            Some("wayland-0"),
-        ));
-        assert!(kde_x11_uinput_hotplug_is_unsafe(
-            None,
-            None,
-            Some("plasma"),
-            None,
-            Some("true"),
-            Some(":1"),
-            None,
-        ));
-
-        assert!(!kde_x11_uinput_hotplug_is_unsafe(
-            Some("wayland"),
-            Some("KDE"),
-            None,
-            None,
-            Some("true"),
-            Some(":0"),
-            Some("wayland-0"),
-        ));
-        assert!(!kde_x11_uinput_hotplug_is_unsafe(
-            Some("x11"),
-            Some("GNOME"),
-            None,
-            None,
-            None,
-            Some(":0"),
-            None,
-        ));
-
+    fn an_unsafe_hotplug_session_refuses_master_pointer_creation() {
         let error = ensure_master_pointer_for_session("regression-test", true)
             .expect_err("the creation choke point must refuse before opening X11 or uinput");
         assert!(is_uinput_unavailable(&error));
@@ -5485,5 +6643,199 @@ mod path_tests {
         let (cum, total) = path_cumulative(&path);
         assert!((total - 0.0).abs() < 1e-9);
         assert_eq!(point_on_path(&path, &cum, total, 0.3), (5, 5));
+    }
+}
+
+#[cfg(test)]
+mod type_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn default_pacing_is_batched_with_no_pauses() {
+        let pacing = TypePacing::default();
+        assert!(pacing.is_batched());
+        assert_eq!(pacing.hold(), Duration::ZERO);
+        assert_eq!(pacing.gap(), Duration::ZERO);
+        assert_eq!(
+            TypePacing::from_args(&serde_json::json!({})),
+            TypePacing::default()
+        );
+    }
+
+    #[test]
+    fn a_positive_delay_holds_each_key_and_waits() {
+        let pacing = TypePacing::from_args(&serde_json::json!({"delay_ms": 30}));
+        assert!(!pacing.is_batched());
+        assert_eq!(pacing.hold(), Duration::from_millis(KEY_DELAY_MS));
+        assert_eq!(pacing.gap(), Duration::from_millis(30));
+        assert!((1..100).all(|sent| !pacing.batch_boundary(sent)));
+    }
+
+    #[test]
+    fn batches_sync_with_the_server_every_sixteen_keys() {
+        let pacing = TypePacing::default();
+        let boundaries: Vec<usize> = (1..=48)
+            .filter(|&sent| pacing.batch_boundary(sent))
+            .collect();
+        assert_eq!(boundaries, vec![16, 32, 48]);
+    }
+
+    #[test]
+    fn the_delay_is_clamped() {
+        let pacing = TypePacing::from_args(&serde_json::json!({"delay_ms": 100_000}));
+        assert_eq!(pacing.delay_ms, 200);
+    }
+}
+
+#[cfg(test)]
+mod mpx_pool_tests {
+    use super::{mpx_owner::Owner, pair_claimable, pair_holder, MasterMode, PairHolder};
+
+    fn this_process() -> Owner {
+        Owner::current().expect("procfs identity")
+    }
+
+    #[test]
+    fn an_empty_mark_frees_a_pair_and_a_token_names_its_holder() {
+        let owner = this_process();
+        let name = format!("{} pointer", owner.master_name(1));
+        assert_eq!(pair_holder(Some(b""), &name), PairHolder::Free);
+        assert_eq!(
+            pair_holder(
+                Some(owner.holder_token().as_bytes()),
+                "CUA anything pointer"
+            ),
+            PairHolder::Owner(owner.clone())
+        );
+        // A pair with no mark yet is held by the creator named in its name.
+        assert_eq!(pair_holder(None, &name), PairHolder::Owner(owner));
+        // Legacy names, foreign masters and unverifiable marks are never ours.
+        assert_eq!(
+            pair_holder(None, "CUA cursor mp-12-3 pointer"),
+            PairHolder::Unknown
+        );
+        assert_eq!(
+            pair_holder(None, "Virtual core pointer"),
+            PairHolder::Unknown
+        );
+        assert_eq!(pair_holder(Some(b"?"), &name), PairHolder::Unknown);
+    }
+
+    #[test]
+    fn only_free_pairs_and_pairs_whose_holder_is_gone_are_taken() {
+        let owner = this_process();
+        assert!(pair_claimable(&PairHolder::Free, |_| panic!(
+            "free needs no check"
+        )));
+        assert!(pair_claimable(&PairHolder::Owner(owner.clone()), |_| true));
+        assert!(!pair_claimable(&PairHolder::Owner(owner.clone()), |_| {
+            false
+        }));
+        assert!(!pair_claimable(&PairHolder::Unknown, |_| true));
+        // This live process's own pair is never taken from under it.
+        assert!(!pair_claimable(&PairHolder::Owner(owner.clone()), |held| {
+            held.stale_in(&owner)
+        }));
+    }
+
+    #[test]
+    fn only_a_remove_mpx_masters_value_of_1_turns_removal_on() {
+        assert_eq!(MasterMode::from_env(Some("1")), MasterMode::Remove);
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("yes"),
+            Some(" 1"),
+        ] {
+            assert_eq!(MasterMode::from_env(value), MasterMode::Pool, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_pool_mode_takes_from_the_pool_and_only_remove_mode_removes_on_release() {
+        assert!(MasterMode::Pool.takes_from_pool());
+        assert!(!MasterMode::Pool.removes_on_release());
+        assert!(!MasterMode::Remove.takes_from_pool());
+        assert!(MasterMode::Remove.removes_on_release());
+    }
+
+    #[test]
+    fn the_startup_reaper_pools_gone_holders_and_with_removal_also_removes_free_pairs_of_gone_creators(
+    ) {
+        let owner = this_process();
+        let held = PairHolder::Owner(owner);
+        let unread = || -> bool { panic!("only a free pair under removal reads its creator") };
+        for mode in [MasterMode::Pool, MasterMode::Remove] {
+            assert!(mode.reaps(&held, |_| true, unread), "{mode:?}");
+            assert!(!mode.reaps(&held, |_| false, unread), "{mode:?}");
+            assert!(
+                !mode.reaps(&PairHolder::Unknown, |_| true, unread),
+                "{mode:?}"
+            );
+        }
+        assert!(!MasterMode::Pool.reaps(&PairHolder::Free, |_| true, unread));
+        assert!(MasterMode::Remove.reaps(&PairHolder::Free, |_| true, || true));
+        assert!(!MasterMode::Remove.reaps(&PairHolder::Free, |_| true, || false));
+    }
+
+    /// trycua/cua#7325: removing any XI2 master device segfaults every running
+    /// Qt 6.5+ client on the display (QTBUG-146876). Only the opt-in removal
+    /// may issue one; by default pairs are pooled for the X server's lifetime.
+    #[test]
+    fn no_code_path_removes_an_xi2_master_device() {
+        let forbidden = ["XIRemove", "Master"].concat();
+        let shell = ["remove", "-master"].concat();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src];
+        let mut offenders = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (line_no, line) in text.lines().enumerate() {
+                        let code = line.split("//").next().unwrap_or("");
+                        if code.contains(&forbidden) || code.contains(&shell) {
+                            offenders.push(format!("{}:{}", path.display(), line_no + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/input/mod.rs");
+        let text = std::fs::read_to_string(&input).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let body = |head: &str, end: &str| {
+            let start = lines
+                .iter()
+                .position(|line| line.starts_with(head))
+                .unwrap();
+            let len = lines[start..].iter().position(|line| *line == end).unwrap();
+            start + 1..start + len + 2
+        };
+        let call = ["remove_master_", "pointer("].concat();
+        let opt_in = body(&format!("fn {call}"), "}");
+        let retire = body("    fn retire(", "    }");
+        let calls: Vec<usize> = (1..=lines.len())
+            .filter(|&n| lines[n - 1].contains(&call) && !opt_in.contains(&n))
+            .collect();
+        assert!(
+            calls.len() == 1 && retire.contains(&calls[0]),
+            "the opt-in removal is called only from MasterMode::retire: {calls:?}"
+        );
+        offenders.retain(|at| {
+            at.rsplit_once(':')
+                .filter(|(file, _)| std::path::Path::new(file) == input)
+                .and_then(|(_, line)| line.parse::<usize>().ok())
+                .is_none_or(|line| !opt_in.contains(&line))
+        });
+        assert!(
+            offenders.is_empty(),
+            "XI2 master removal crashes Qt 6.5+ apps (#7325): {offenders:?}"
+        );
     }
 }

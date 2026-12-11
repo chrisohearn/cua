@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! Find the menu item a key combination stands for.
 //!
 //! Background key events reach a window's views but never its app's menu key
-//! equivalents (see `input::keyboard::hotkey_no_auth`). A background
+//! equivalents (see `input::keyboard::press_key_no_auth`). A background
 //! `cmd+s` to TextEdit was reported as "Pressed" and saved nothing. When a
 //! combo is a menu item's key equivalent, `hotkey` acts on that menu item
 //! through accessibility instead, or refuses when macOS keeps the item

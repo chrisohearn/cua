@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 //! `get_guide` over the real MCP wire: the server instructions and tool
 //! descriptions point at it, and an agent with no skill installed can fetch a
 //! guide, or learn the valid topics from an error, through a tool call.
@@ -103,6 +106,7 @@ fn an_agent_with_no_skill_installed_can_fetch_the_drag_and_browser_guidance() {
         );
         assert!(body.len() > 500, "{topic} returned almost nothing");
         assert_eq!(result["structuredContent"]["topic"], topic);
+        assert_eq!(result["structuredContent"]["text"], body.as_str());
     }
     let drag = text(&call(&mut driver, json!({"topic": "drag"})));
     assert!(drag.contains("`drag`"), "{drag}");

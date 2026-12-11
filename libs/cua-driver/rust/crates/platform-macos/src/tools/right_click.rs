@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
@@ -37,13 +40,18 @@ fn def() -> &'static ToolDef {
                to the pid. Driver converts image-pixel → screen-point internally. \
                `modifier` forces the CGEvent path (AX actions don't propagate modifier keys).\n\n\
              Exactly one of `element_token` or (`x` AND `y`) must be provided. `pid` is \
-             required with `x`, `y`; an `element_token` carries its own pid."
+             required with `x`, `y`; an `element_token` carries its own pid.\n\n\
+             In the background, a target that opens a context menu (it lists `show_menu`) or a \
+             popup's menu is not right-clicked while another app's window covers its window: \
+             the menu would bring the window above the user's. The call is refused with \
+             `background_unavailable` (reason `context_menu_would_raise_window`); use the \
+             app's menu bar (`invoke_menu`) or a keyboard shortcut."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": [],
             "properties": {
-                "session": { "type": "string", "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Omit it to use the authenticated transport's implicit lifecycle session." },
+                "session": cua_driver_core::tool_schema::session_schema(),
                 "pid": { "type": "integer", "description": "Target process ID. Optional with element_token (the token carries the pid)." },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
                 "window_id": {
@@ -138,6 +146,30 @@ impl Tool for RightClickTool {
                 Ok(lease) => lease,
                 Err(refusal_result) => return refusal_result,
             };
+            if let Some(refusal) =
+                super::refuse_if_disabled(pid, wid, &element_guard, "AXShowMenu", false).await
+            {
+                return refusal;
+            }
+
+            // A context menu opened in the background raises its window over
+            // the user's while another app covers it: refuse instead.
+            let menu_guard = element_guard.clone();
+            let refusal = tokio::task::spawn_blocking(move || {
+                super::menu_raise::background_menu_refusal(
+                    pid,
+                    wid,
+                    Some(idx),
+                    menu_guard.as_ptr() as AXUIElementRef,
+                    true,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(refusal) = refusal {
+                return refusal;
+            }
 
             // The context menu steals key focus from the user's app when the
             // target is in the background; the guard hands it back.
@@ -210,6 +242,39 @@ impl Tool for RightClickTool {
         } else {
             None
         };
+        if let Some(wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
+            if let Err(refusal) =
+                super::refuse_point_under_own_popup(pid, wid, screen_x, screen_y).await
+            {
+                return refusal;
+            }
+        }
+
+        // A background right-click that opens a context menu (or a popup's
+        // menu) raises the window over the user's while another app covers
+        // it: refuse before the cursor moves.
+        if let Some(menu_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
+            let refusal = tokio::task::spawn_blocking(move || unsafe {
+                let element =
+                    crate::ax::bindings::element_at_screen_position(pid, screen_x, screen_y)?;
+                let refusal = crate::ax::exact_target::element_window_id(element)
+                    .is_some_and(|window| window.is(menu_wid))
+                    .then(|| {
+                        super::menu_raise::background_menu_refusal(
+                            pid, menu_wid, None, element, true,
+                        )
+                    })
+                    .flatten();
+                core_foundation::base::CFRelease(element as _);
+                refusal
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(refusal) = refusal {
+                return refusal;
+            }
+        }
 
         // Pin overlay above the target window before animating.
         if let Some(wid) = window_id {
@@ -235,11 +300,19 @@ impl Tool for RightClickTool {
         };
 
         let fg = delivery_mode.is_foreground() && window_id.is_some();
-        let route = match super::pixel_route::resolve(pid, fg, window_id, "mouse_right_click").await
+        let route = match super::pixel_route::resolve(
+            pid,
+            fg,
+            window_id,
+            "mouse_right_click",
+            super::pixel_route::PointerGesture::Other,
+        )
+        .await
         {
             Ok(route) => route,
             Err(refusal) => return refusal,
         };
+        let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let _key_focus = (!fg)
                 .then(|| crate::key_focus_guard::protect(pid))
@@ -250,7 +323,7 @@ impl Tool for RightClickTool {
                     // Warp the hardware pointer and post at the HID tap; see
                     // `pixel_route` for the cross-platform foreground contract.
                     return crate::input::mouse::click_at_xy_desktop_with_modifiers(
-                        screen_x, screen_y, 1, "right", &m,
+                        prompt, screen_x, screen_y, 1, "right", &m,
                     );
                 }
                 if let Some(wid) = window_id {
@@ -290,14 +363,17 @@ impl Tool for RightClickTool {
             .with_structured(serde_json::json!({
                 "path": super::pixel_route::path_label(route), "verified": false, "effect": "unverifiable"
             })),
-            Ok(Err(e)) if route == super::pixel_route::PixelClickRoute::ForegroundHid => {
-                super::pixel_route::foreground_unavailable(
-                    "Right-click",
-                    window_id.unwrap_or_default(),
-                    &e.to_string(),
-                )
-            }
-            Ok(Err(e)) => ToolResult::error(format!("Right-click failed: {e}")),
+            Ok(Err(e)) => match crate::security_prompt::tool_result(&e) {
+                Some(refusal) => refusal,
+                None if route == super::pixel_route::PixelClickRoute::ForegroundHid => {
+                    super::pixel_route::foreground_unavailable(
+                        "Right-click",
+                        window_id.unwrap_or_default(),
+                        &e.to_string(),
+                    )
+                }
+                None => ToolResult::error(format!("Right-click failed: {e}")),
+            },
             Err(e)     => ToolResult::error(format!("Task error: {e}")),
         }
     }
