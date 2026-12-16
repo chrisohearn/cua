@@ -21,8 +21,6 @@
 ## Build & test commands
 
 - Pre-push check: `scripts/ci/prepush.sh` (`--fast` for docs-only changes)
-- Host Cua Driver build (`PATH="$HOME/.cargo/bin:$PATH"`, from `libs/cua-driver/rust`):
-  `cargo build --locked -p cua-driver -p cursor-theme-cli --release --features cua-driver/portal-input`
 - Focused hermetic driver tests (from `libs/cua-driver/rust`):
   - `cargo test --locked -p cua-driver-core --lib browser::`
   - `cargo test --locked -p platform-linux --features portal-input --lib browser_setup_ui`
@@ -75,6 +73,6 @@ behavior.
   precedence, and release assets instead.
 
 <!-- fork:start -->
-This is `chrisohearn/cua`, a fork of `trycua/cua`. It is the head repository for our upstream PRs and the source of the Cua Driver build behind this Omarchy host's daemon and agent desktop.
-Read [`FORK.md`](FORK.md) before working here: it covers what differs from upstream, how to build, install and verify our build, and how to sync.
+This is `chrisohearn/cua`, an upstream-contribution fork of `trycua/cua`. It is the head repository for our upstream PRs; machines run stock upstream `cua-driver` releases rather than a custom host build.
+Read [`FORK.md`](FORK.md) before working here: it covers fork settings, open upstream PRs, and how to sync.
 <!-- fork:end -->
